@@ -3,87 +3,108 @@
  * @NScriptType UserEventScript
  * @NModuleScope SameAccount
  *
- * Royal Bag - Stamp how an invoice was paid onto the invoice (custbody_rb_paid_by),
- * taken from the Customer Payment(s) applied to it. Printed on the invoice PDF as "Paid by: ...".
+ * Royal Bag - Keep the invoice "Paid by" field (custbody_rb_pay_method) up to date.
  *
- *   Card    -> "Visa ending in 1234"
- *   Check   -> "Check #10452"
- *   Other   -> payment method name, e.g. "ACH", "Wire", "Cash"
+ * One script, deployed on four record types. Whatever fires it, it works out which
+ * invoices are affected and rebuilds their label from everything applied to them:
  *
- * Deploy on: Customer Payment | Events: Create, Edit | Execute as: Administrator
+ *   Payment (Customer Payment)  -> invoices on its Apply tab
+ *   Deposit Application         -> invoices on its Apply tab
+ *   Customer Deposit            -> invoices the deposit has already been applied to
+ *   Invoice                     -> itself (covers invoices created after the deposit/payment)
+ *
+ * Large payments: a User Event has 1,000 governance units. Updating an invoice costs ~10,
+ * so a payment applied to ~80+ invoices can't finish in one run. The script updates as many
+ * as it safely can, then hands the rest to the pay method sync Map/Reduce in the background.
+ *
+ * Deploy on each record type above | Events: blank (all) | Execute as: Administrator
+ * Requires rb_pay_method_lib.js in the same folder.
  */
-define(['N/record', 'N/search', 'N/log'], (record, search, log) => {
+define(['N/record', 'N/task', 'N/log', './rb_pay_method_lib'], (record, task, log, lib) => {
 
-    const INVOICE_FIELD = 'custbody_rb_paid_by';
+    /** Script ID of the pay method sync Map/Reduce (Script record > ID). Change if yours differs. */
+    const SYNC_MR_SCRIPT_ID = 'customscript_rb_mr_inv_pay_method_sync';
 
-    const safeText = (rec, fieldId) => {
-        try { return String(rec.getText({ fieldId }) || ''); } catch (e) { return ''; }
-    };
-    const safeValue = (rec, fieldId) => {
-        try { return String(rec.getValue({ fieldId }) || ''); } catch (e) { return ''; }
-    };
+    /** Stop and hand off when this many governance units remain (leaves room for the handoff). */
+    const USAGE_FLOOR = 100;
 
-    /** Builds the "Paid by" label for one payment. */
-    const getPaymentLabel = (pmt) => {
-        const method   = safeText(pmt, 'paymentmethod').trim();   // legacy payment method, e.g. "Visa", "Check", "ACH"
-        const option   = safeText(pmt, 'paymentoption').trim();   // payment instrument, e.g. "Visa ************1234"
-        const ccMasked = safeValue(pmt, 'ccnumber');              // legacy masked card
-        const checkNum = safeValue(pmt, 'checknum').trim();
+    /** Invoice IDs from a transaction's Apply sublist (applied lines only). */
+    const appliedInvoiceIds = (rec) => {
+        const ids = [];
+        if (!rec) return ids;
+        let lines = 0;
+        try { lines = rec.getLineCount({ sublistId: 'apply' }); } catch (e) { return ids; }
 
-        // 1) Card (or other instrument with a masked number) -> brand + last 4
-        for (const src of [option, ccMasked]) {
-            const m = src.match(/(\d{4})\D*$/);
-            if (m) {
-                let brand = method || option.replace(/[\d*•xX#\-\s]+$/, '').replace(/ending in$/i, '').trim();
-                if (!brand) brand = 'Card';
-                return `${brand} ending in ${m[1]}`;
-            }
+        for (let i = 0; i < lines; i++) {
+            const applied = rec.getSublistValue({ sublistId: 'apply', fieldId: 'apply', line: i });
+            if (!applied) continue;
+            const tranType = String(rec.getSublistValue({ sublistId: 'apply', fieldId: 'type', line: i }) || '');
+            if (!/inv/i.test(tranType)) continue;
+            const id = rec.getSublistValue({ sublistId: 'apply', fieldId: 'internalid', line: i })
+                || rec.getSublistValue({ sublistId: 'apply', fieldId: 'doc', line: i });
+            if (id) ids.push(String(id));
         }
+        return ids;
+    };
 
-        // 2) Check -> check number
-        if (checkNum && (!method || /check|cheque/i.test(method))) {
-            return `Check #${checkNum}`;
+    /** Sends invoices this run couldn't reach to the sync Map/Reduce. */
+    const handOff = (invoiceIds, sourceLabel) => {
+        try {
+            const mrTask = task.create({
+                taskType: task.TaskType.MAP_REDUCE,
+                scriptId: SYNC_MR_SCRIPT_ID,
+                params: { custscript_rb_pm_invoice_ids: invoiceIds.join(',') }
+            });
+            const taskId = mrTask.submit();
+            log.audit({
+                title: `Handed ${invoiceIds.length} invoices to background sync`,
+                details: `${sourceLabel} | task ${taskId}`
+            });
+        } catch (e) {
+            // Usually means every deployment of the sync script is busy. The scheduled
+            // safety-net run will still fill any of these that are blank.
+            log.error({
+                title: `Could not hand off ${invoiceIds.length} invoices (${sourceLabel})`,
+                details: { error: e, invoiceIds: invoiceIds.join(',') }
+            });
         }
-
-        // 3) Anything else -> method name
-        return method || option || 'Payment';
     };
 
     const afterSubmit = (ctx) => {
         const { UserEventType } = ctx;
-        if (![UserEventType.CREATE, UserEventType.EDIT].includes(ctx.type)) return;
+        const isDelete = ctx.type === UserEventType.DELETE;
+        const recType = (ctx.newRecord || ctx.oldRecord).type;
+        const recId = (ctx.newRecord || ctx.oldRecord).id;
+        const sourceLabel = `${recType} ${recId}`;
+        const invoiceIds = new Set();
 
-        const pmt = record.load({ type: record.Type.CUSTOMER_PAYMENT, id: ctx.newRecord.id });
-        const label = getPaymentLabel(pmt);
+        try {
+            if (recType === record.Type.INVOICE) {
+                // Our own field update fires as XEDIT - ignore it to avoid loops.
+                if (isDelete || ctx.type === UserEventType.XEDIT) return;
+                invoiceIds.add(String(recId));
 
-        const lines = pmt.getLineCount({ sublistId: 'apply' });
-        for (let i = 0; i < lines; i++) {
-            if (!pmt.getSublistValue({ sublistId: 'apply', fieldId: 'apply', line: i })) continue;
+            } else if (recType === record.Type.CUSTOMER_DEPOSIT) {
+                if (isDelete) return; // its deposit applications are removed with it and fire on their own
+                lib.invoicesForDeposit(recId).forEach((id) => invoiceIds.add(String(id)));
 
-            const tranType = String(pmt.getSublistValue({ sublistId: 'apply', fieldId: 'type', line: i }) || '');
-            if (!/inv/i.test(tranType)) continue;
-
-            const invoiceId = pmt.getSublistValue({ sublistId: 'apply', fieldId: 'internalid', line: i })
-                || pmt.getSublistValue({ sublistId: 'apply', fieldId: 'doc', line: i });
-            if (!invoiceId) continue;
-
-            try {
-                // Paid with more than one payment? List each method once.
-                const current = search.lookupFields({
-                    type: search.Type.INVOICE, id: invoiceId, columns: [INVOICE_FIELD]
-                })[INVOICE_FIELD] || '';
-
-                if (current.split(', ').includes(label)) continue;
-
-                record.submitFields({
-                    type: record.Type.INVOICE,
-                    id: invoiceId,
-                    values: { [INVOICE_FIELD]: current ? `${current}, ${label}` : label },
-                    options: { enableSourcing: false, ignoreMandatoryFields: true }
-                });
-            } catch (e) {
-                log.error({ title: `Could not stamp invoice ${invoiceId}`, details: e });
+            } else {
+                // Customer Payment / Deposit Application: before and after values,
+                // so invoices that were unapplied get cleaned up too.
+                appliedInvoiceIds(ctx.oldRecord).forEach((id) => invoiceIds.add(id));
+                if (!isDelete) {
+                    const fresh = record.load({ type: recType, id: recId });
+                    appliedInvoiceIds(fresh).forEach((id) => invoiceIds.add(id));
+                }
             }
+
+            if (!invoiceIds.size) return;
+
+            const result = lib.syncInvoices([...invoiceIds], { minUsage: USAGE_FLOOR });
+            if (result.remaining.length) handOff(result.remaining, sourceLabel);
+
+        } catch (e) {
+            log.error({ title: `Pay method sync failed for ${sourceLabel}`, details: e });
         }
     };
 

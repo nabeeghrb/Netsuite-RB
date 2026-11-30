@@ -5,21 +5,26 @@
  * Royal Bag - Shared logic for the invoice "Paid by" field (custbody_rb_pay_method).
  *
  * Rebuilds the label from scratch from everything applied to the invoice:
- *   Customer Payment                      -> that payment's method
+ *   Customer Payment                        -> that payment's method
  *   Deposit Application -> Customer Deposit -> the deposit's method
- *   Credit Memo                            -> "Credit Memo"
+ *   Credit Memo                              -> "Credit Memo"
  *
  * Labels:
  *   Card    -> "Credit Card ending in 1234" (or just "Credit Card" when no masked number is stored)
  *   Check   -> "Check #10452"
  *   Other   -> payment method name, e.g. "ACH", "Wire", "Cash"
  *
- * Used by rb_ue_payment_method_to_invoice.js and rb_mr_invoice_pay_method_sync.js.
- * Keep this file in the same File Cabinet folder as those two scripts.
+ * Built for volume: one payment applied to 100+ invoices is looked up in a few batched
+ * queries, each payment/deposit is read once, and only invoices whose value changes are saved.
+ * syncInvoices() stops early when governance runs low and returns the invoices it didn't reach.
+ *
+ * Used by rb_ue_payment_method_to_invoice.js, rb_mr_invoice_pay_method_sync.js and the
+ * auto-invoice Map/Reduce. Keep this file in the same File Cabinet folder as those scripts.
  */
-define(['N/record', 'N/query', 'N/search', 'N/log'], (record, query, search, log) => {
+define(['N/record', 'N/query', 'N/runtime', 'N/log'], (record, query, runtime, log) => {
 
     const INVOICE_FIELD = 'custbody_rb_pay_method';
+    const BATCH_SIZE = 500; // ids per SuiteQL IN (...) list
 
     /**
      * Customer-friendly payment method names for the invoice.
@@ -67,86 +72,161 @@ define(['N/record', 'N/query', 'N/search', 'N/log'], (record, query, search, log
         return method || option || '';
     };
 
-    const runQuery = (sql, params) => query.runSuiteQL({ query: sql, params }).asMappedResults();
+    // ---------- helpers ----------
 
-    /** Everything applied to the invoice that should appear in "Paid by". */
-    const getSources = (invoiceId) => {
-        const sources = [];
-        const applied = runQuery(
-            `SELECT DISTINCT t.id, t.type
-               FROM nexttransactionlinelink l
-               JOIN transaction t ON t.id = l.nextdoc
-              WHERE l.previousdoc = ?
-                AND t.type IN ('CustPymt', 'DepAppl', 'CustCred')
-              ORDER BY t.id`,
-            [invoiceId]
-        );
+    const toIds = (list) => [...new Set((list || [])
+        .map((v) => parseInt(v, 10))
+        .filter((n) => Number.isInteger(n) && n > 0))];
 
-        applied.forEach((row) => {
-            if (row.type === 'CustPymt') {
-                sources.push({ type: record.Type.CUSTOMER_PAYMENT, id: row.id });
-            } else if (row.type === 'CustCred') {
-                sources.push({ fixedLabel: 'Credit Memo' });
-            } else if (row.type === 'DepAppl') {
-                // A deposit application carries no method itself; use the deposit it came from.
-                runQuery(
-                    `SELECT DISTINCT t.id
-                       FROM previoustransactionlinelink l
-                       JOIN transaction t ON t.id = l.previousdoc
-                      WHERE l.nextdoc = ? AND t.type = 'CustDep'`,
-                    [row.id]
-                ).forEach((dep) => sources.push({ type: record.Type.CUSTOMER_DEPOSIT, id: dep.id }));
-            }
-        });
-        return sources;
+    const chunk = (arr, size) => {
+        const out = [];
+        for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+        return out;
     };
 
-    /** Builds the full "Paid by" text for an invoice, e.g. "Credit Card, Check #10452". */
-    const buildInvoiceLabel = (invoiceId) => {
-        const labels = [];
-        getSources(invoiceId).forEach((src) => {
-            let label = src.fixedLabel || '';
-            if (!label) {
-                try {
-                    label = labelFromRecord(record.load({ type: src.type, id: src.id }));
-                } catch (e) {
-                    log.error({ title: `Could not read ${src.type} ${src.id}`, details: e });
+    /** Runs a query once per batch of ids. ids are integers, so inlining them is safe. */
+    const queryByIds = (ids, buildSql) => {
+        const rows = [];
+        chunk(ids, BATCH_SIZE).forEach((batch) => {
+            const sql = buildSql(batch.join(','));
+            rows.push(...query.runSuiteQL({ query: sql }).asMappedResults());
+        });
+        return rows;
+    };
+
+    const remainingUsage = () => runtime.getCurrentScript().getRemainingUsage();
+
+    // ---------- batched lookups ----------
+
+    /** { invoiceId: [ {key, type, id} or {key, fixedLabel} ] } in a few queries for any number of invoices. */
+    const getSourcesForInvoices = (invoiceIds) => {
+        const byInvoice = {};
+        invoiceIds.forEach((id) => { byInvoice[id] = []; });
+
+        const direct = queryByIds(invoiceIds, (list) => `
+            SELECT DISTINCT l.previousdoc AS invoice_id, t.id AS source_id, t.type AS source_type
+              FROM nexttransactionlinelink l
+              JOIN transaction t ON t.id = l.nextdoc
+             WHERE l.previousdoc IN (${list})
+               AND t.type IN ('CustPymt', 'DepAppl', 'CustCred')`);
+
+        // A deposit application carries no method itself; map each one to its deposit(s).
+        const depApplIds = toIds(direct.filter((r) => r.source_type === 'DepAppl').map((r) => r.source_id));
+        const depositsByAppl = {};
+        if (depApplIds.length) {
+            queryByIds(depApplIds, (list) => `
+                SELECT DISTINCT l.nextdoc AS appl_id, t.id AS deposit_id
+                  FROM previoustransactionlinelink l
+                  JOIN transaction t ON t.id = l.previousdoc
+                 WHERE l.nextdoc IN (${list}) AND t.type = 'CustDep'`)
+                .forEach((r) => {
+                    (depositsByAppl[r.appl_id] = depositsByAppl[r.appl_id] || []).push(r.deposit_id);
+                });
+        }
+
+        direct
+            .sort((a, b) => a.source_id - b.source_id)
+            .forEach((r) => {
+                const list = byInvoice[r.invoice_id];
+                if (!list) return;
+                if (r.source_type === 'CustPymt') {
+                    list.push({ key: `pay:${r.source_id}`, type: record.Type.CUSTOMER_PAYMENT, id: r.source_id });
+                } else if (r.source_type === 'CustCred') {
+                    list.push({ key: 'credit', fixedLabel: 'Credit Memo' });
+                } else {
+                    (depositsByAppl[r.source_id] || []).forEach((depId) =>
+                        list.push({ key: `dep:${depId}`, type: record.Type.CUSTOMER_DEPOSIT, id: depId }));
                 }
+            });
+        return byInvoice;
+    };
+
+    /** { invoiceId: current field value } in one query per 500 invoices. */
+    const getCurrentValues = (invoiceIds) => {
+        const values = {};
+        queryByIds(invoiceIds, (list) => `
+            SELECT t.id, t.${INVOICE_FIELD} AS val
+              FROM transaction t
+             WHERE t.id IN (${list})`)
+            .forEach((r) => { values[r.id] = r.val || ''; });
+        return values;
+    };
+
+    /** Label for a list of sources; each payment/deposit is loaded at most once per run. */
+    const buildLabel = (sources, labelCache) => {
+        const labels = [];
+        sources.forEach((src) => {
+            if (!(src.key in labelCache)) {
+                let label = src.fixedLabel || '';
+                if (!label) {
+                    try {
+                        label = labelFromRecord(record.load({ type: src.type, id: src.id }));
+                    } catch (e) {
+                        log.error({ title: `Could not read ${src.type} ${src.id}`, details: e });
+                    }
+                }
+                labelCache[src.key] = label;
             }
+            const label = labelCache[src.key];
             if (label && !labels.includes(label)) labels.push(label);
         });
         return labels.join(', ');
     };
 
-    /** Recalculates the field on one invoice. Only writes when the value changes. */
-    const syncInvoice = (invoiceId) => {
-        if (!invoiceId) return false;
-        const label = buildInvoiceLabel(invoiceId);
-        const current = search.lookupFields({
-            type: search.Type.INVOICE, id: invoiceId, columns: [INVOICE_FIELD]
-        })[INVOICE_FIELD] || '';
+    // ---------- public ----------
 
-        if (current === label) return false;
+    /**
+     * Recalculates the field on many invoices at once.
+     * options.minUsage: stop when remaining governance drops below this (0 = never stop).
+     * Returns { updated: [ids], remaining: [ids not reached] }.
+     */
+    const syncInvoices = (invoiceIds, options = {}) => {
+        const minUsage = options.minUsage || 0;
+        const ids = toIds(invoiceIds);
+        const result = { updated: [], remaining: [] };
+        if (!ids.length) return result;
 
-        record.submitFields({
-            type: record.Type.INVOICE,
-            id: invoiceId,
-            values: { [INVOICE_FIELD]: label },
-            options: { enableSourcing: false, ignoreMandatoryFields: true }
-        });
-        return true;
+        const sourcesByInvoice = getSourcesForInvoices(ids);
+        const current = getCurrentValues(ids);
+        const labelCache = {};
+
+        for (let i = 0; i < ids.length; i++) {
+            if (minUsage && remainingUsage() < minUsage) {
+                result.remaining = ids.slice(i);
+                break;
+            }
+            const invoiceId = ids[i];
+            const label = buildLabel(sourcesByInvoice[invoiceId] || [], labelCache);
+            if ((current[invoiceId] || '') === label) continue;
+
+            try {
+                record.submitFields({
+                    type: record.Type.INVOICE,
+                    id: invoiceId,
+                    values: { [INVOICE_FIELD]: label },
+                    options: { enableSourcing: false, ignoreMandatoryFields: true }
+                });
+                result.updated.push(invoiceId);
+            } catch (e) {
+                log.error({ title: `Could not update invoice ${invoiceId}`, details: e });
+            }
+        }
+        return result;
     };
 
-    /** Invoices a Customer Deposit has been applied to (through its deposit applications). */
-    const invoicesForDeposit = (depositId) => runQuery(
-        `SELECT DISTINCT inv.id
-           FROM nexttransactionlinelink d
-           JOIN transaction da ON da.id = d.nextdoc AND da.type = 'DepAppl'
-           JOIN nexttransactionlinelink a ON a.nextdoc = da.id
-           JOIN transaction inv ON inv.id = a.previousdoc AND inv.type = 'CustInvc'
-          WHERE d.previousdoc = ?`,
-        [depositId]
-    ).map((r) => r.id);
+    /** Single-invoice convenience wrapper. Returns true when the value changed. */
+    const syncInvoice = (invoiceId) => syncInvoices([invoiceId]).updated.length > 0;
 
-    return { INVOICE_FIELD, syncInvoice, invoicesForDeposit };
+    /** Invoices a Customer Deposit has been applied to (through its deposit applications). */
+    const invoicesForDeposit = (depositId) => query.runSuiteQL({
+        query: `SELECT DISTINCT inv.id
+                  FROM nexttransactionlinelink d
+                  JOIN transaction da ON da.id = d.nextdoc AND da.type = 'DepAppl'
+                  JOIN nexttransactionlinelink a ON a.nextdoc = da.id
+                  JOIN transaction inv ON inv.id = a.previousdoc AND inv.type = 'CustInvc'
+                 WHERE d.previousdoc = ?`,
+        params: [depositId]
+    }).asMappedResults().map((r) => r.id);
+
+    return { INVOICE_FIELD, syncInvoice, syncInvoices, invoicesForDeposit };
 });
