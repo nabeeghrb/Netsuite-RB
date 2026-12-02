@@ -57,12 +57,12 @@ define(['N/query', 'N/runtime', 'N/format', 'N/url', 'N/log'], function (query, 
   // ── CONFIGURATION — the pod registry and account exceptions (from the retention-pod skill) ──
   var RB_CONFIG = {
     REPS: { 'Fay Singer': 749, 'Taylor Kennedy': 496615, 'Gianna Saviano': 1006783, 'Riki Friedman': 20,
-            'Mendy Eagle': 8, 'Renee Goldenberg': 21, 'Sruly Marsow': 317501 },
+            'Mendy Eagle': 8, 'Renee Goldenberg': 21, 'Sruly Marsow': 317501, 'Avi Uzvolk': 1092097 },
     PODS: [
       { id: 'pod_fay', name: 'Retention Pod — Fay, Taylor, Gianna & Riki', group: 'Fay pod',
         members: ['Fay Singer', 'Taylor Kennedy', 'Gianna Saviano', 'Riki Friedman'] },
-      { id: 'pod_mendy', name: 'Retention Pod — Mendy, Renee & Sruly', group: 'Mendy pod',
-        members: ['Mendy Eagle', 'Renee Goldenberg', 'Sruly Marsow'] }
+      { id: 'pod_mendy', name: 'Retention Pod — Mendy, Renee, Sruly & Avi', group: 'Mendy pod',
+        members: ['Mendy Eagle', 'Renee Goldenberg', 'Sruly Marsow', 'Avi Uzvolk'] }
     ],
     TEAM_NAME: 'Retention — Whole Team',
     EXCLUSIONS: [

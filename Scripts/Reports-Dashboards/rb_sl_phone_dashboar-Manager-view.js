@@ -17,7 +17,7 @@
  *   custscript_rbpd_tickets       Checkbox — include support tickets (support roster = on, sales roster = off)
  *
  * URL overrides (handy for one deployment serving several rosters):
- *   &reps=653584,496615   &start=2026-03-01   &tickets=F   &format=json
+ *   &reps=496615,317501   &start=2026-03-01   &tickets=F   &format=json
  *
  * Field decoding (verified against live records, Nov 2026):
  *   - Owner is phonecall.assigned (NOT owner).
@@ -34,7 +34,7 @@
 define(['N/query', 'N/runtime', 'N/log'], (query, runtime, log) => {
 
     const DEFAULTS = {
-        roster: '653584,496615,317501,1006783',   // Moshe Naiman, Taylor Kennedy, Sruly Marsow, Gianna Saviano
+        roster: '496615,317501,1006783,1092097',   // Taylor Kennedy, Sruly Marsow, Gianna Saviano, Avi Uzvolk
         start: '2026-01-01',
         scoredFrom: '2026-02-26',                  // AI scoring went live late Feb 2026
         tickets: true
@@ -155,7 +155,9 @@ define(['N/query', 'N/runtime', 'N/log'], (query, runtime, log) => {
     // Strip the account-code prefix NetSuite prepends to some company names ("C4402 Acme" -> "Acme").
     function cleanName(name, code) {
         if (!name) return '';
-        let n = String(name).trim();
+        // NetSuite stores some names HTML-encoded ("Bob&#39;s"); decode so the page shows them once-escaped.
+        let n = String(name).replace(/&#(\d+);/g, (m, d) => String.fromCharCode(Number(d)))
+            .replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').trim();
         if (code && n.indexOf(code) === 0) n = n.slice(String(code).length).replace(/^[\s-]+/, '');
         return n;
     }
