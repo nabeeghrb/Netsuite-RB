@@ -134,16 +134,16 @@ style="width: 100%; margin-top: 48px; padding-bottom: 12; border-bottom: 0.3px s
 style="width: 100%; margin-top: 16px; border-collapse: separate; border-spacing: 0; border: 1px solid black;">
 <thead>
 <tr>
-<th style="width: 8%; text-align: center;">Qty</th>
-<th style="width: 14%; text-align: left;">SKU</th>
+<th style="width: 7%; text-align: center;">Qty</th>
+<th style="width: 8%; text-align: center;">Unit</th>
+<th style="width: 13%; text-align: left;">SKU</th>
 <#if isCustom>
-<th style="width: 14%; text-align: left;">Quote #</th>
-<th style="width: 32%; text-align: left;">Description</th>
+<th style="width: 11%; text-align: left;">Quote #</th>
+<th style="width: 29%; text-align: left;">Description</th>
 <th style="width: 8%; text-align: center;">Ov/Un %</th>
 <#else>
 <th style="width: 14%; text-align: left;">Vendor SKU</th>
-<th style="width: 32%; text-align: left;">Description</th>
-<th style="width: 8%; text-align: center;">Unit</th>
+<th style="width: 34%; text-align: left;">Description</th>
 </#if>
 <th style="width: 11%; text-align: right;">Rate</th>
 <th style="width: 13%; text-align: right;">Total</th>
@@ -152,6 +152,7 @@ style="width: 100%; margin-top: 16px; border-collapse: separate; border-spacing:
 <#list transaction.item as item>
 <tr>
 <td class="cell" style="text-align: center;"><span>${item.quantity}</span></td>
+<td class="cell-div" style="text-align: center;"><span>${item.units}</span></td>
 <td class="cell-div" style="text-align: left;"><span>${item.custcol_rb_itemsku}</span></td>
 <#if isCustom>
 <td class="cell-div" style="text-align: left;"><span>${item.custcol_rb_vendorquotenum}</span></td>
@@ -165,7 +166,6 @@ style="width: 100%; margin-top: 16px; border-collapse: separate; border-spacing:
 <#else>
 <td class="cell-div" style="text-align: left;"><span>${item.vendorname}</span></td>
 <td class="cell-div" style="text-align: left;"><span>${item.description}</span></td>
-<td class="cell-div" style="text-align: center;"><span>${item.units}</span></td>
 </#if>
 <td class="cell-div" style="text-align: right;"><span>${item.rate}</span></td>
 <td class="cell-div" style="text-align: right;"><span>${item.amount}</span></td>
