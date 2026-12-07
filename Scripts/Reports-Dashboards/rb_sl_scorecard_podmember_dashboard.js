@@ -3,227 +3,45 @@
  * @NScriptType Suitelet
  * @NModuleScope SameAccount
  *
- * RoyalBag weekly L10 scorecard — pod member page, live from NetSuite.
- * SINGLE-FILE BUILD: upload this one file, create a Suitelet script from it, deploy.
+ * RoyalBag weekly L10 scorecard -- live from NetSuite, one page for everyone.
  *
- * Opens as the person viewing it (runtime.getCurrentUser()); a rep only ever sees their
- * own scorecard. Every load pulls the records with SuiteQL and computes on the spot —
- * no scheduled task, no weekly rebuild; the four-week window rolls forward every Monday.
+ * Opens as the person viewing it (runtime.getCurrentUser()):
+ *   - Sara (and anyone listed in custscript_rb_sc_directors) gets the Director's TEAM file:
+ *     her team rows to enter in Success.co, a tab per pod, a tab per person, Dig into the data.
+ *   - A pod lead (Fay, Mendy) gets own rows + "My pod" + a tab per pod member.
+ *   - Every other rep gets their own rows only. Nobody else's names or numbers appear.
+ * Every load pulls the records with SuiteQL and computes on the spot, so there is no
+ * weekly refresh: the four-week window rolls forward by itself every Monday.
  *
- * DEPLOYMENT (see the notes at the bottom of this header):
- *   - Status: Released. Audience: sales + support roles, plus your admin role.
- *   - Execute As Role: a role that can read ALL messages, support cases, phone calls,
- *     customers and transactions (e.g. Administrator). Without it a rep restricted to
- *     their own records silently gets different numbers.
+ * Script parameters (all optional):
+ *   custscript_rb_sc_admins        comma-separated employee ids who may switch view (?view=team|<First name>).
+ *                                  Deliberately NOT role-based: with "Execute As Role" the reported
+ *                                  role can be the elevated one, which would hand every rep the switch.
+ *   custscript_rb_sc_directors     comma-separated employee ids who get the TEAM view (default: 7 = Sara Ziegler)
+ *   custscript_rb_sc_cache_minutes cache a computed page for N minutes (default 10, 0 = off)
  *
- * Who sees what: a rep sees ONLY their own scorecard. Users logged in with one of the
- * MANAGER_ROLES below also get a rep dropdown and can open any rep's scorecard. For
- * everyone else the dropdown is not rendered and &rep= is ignored.
+ * URL parameters:  view=team|<First name> (admins) \u00b7 refresh=1 (skip the cache) \u00b7 diag=1 (admins, JSON)
  *
- * Time zones: NetSuite hands back message times in UTC, phone calls in Eastern, and
- * support cases / customers / transactions in the LOGGED-IN USER'S time zone. Each is
- * converted to the office clock (Eastern) for the business-hours measures, and every
- * time shown on the page is converted to the viewer's own time zone.
+ * DEPLOY (this one file is everything -- calendar, engine and page are bundled inside it)
+ *   1. File Cabinet > SuiteScripts: upload this file.
+ *   2. Customization > Scripting > Scripts > New: pick the file, type Suitelet.
+ *      Add the three optional parameters above (Free-Form Text, Free-Form Text, Integer).
+ *   3. Deploy: Status Released. Execute As Role = Administrator (or any role that can see
+ *      messages, cases, phone calls, customers, contacts, transactions and saved search
+ *      customsearch_rep_customer_by_most_recent). Audience: the sales roles / employees.
+ *      Who sees what is decided by the viewer's employee id, never by the role.
+ *   4. Open the deployment URL. First load takes longest (all queries + retention); repeat
+ *      loads inside the cache window are instant. ~650 governance units on a cold load.
  *
- * Optional script parameters (safe to leave unset):
- *   custscript_rb_sc_cache_minutes   Integer: how long a computed page is reused (default 30, 0 = off).
- *                                    One computation builds EVERY rep's page, so after the first
- *                                    load all reps (and the manager dropdown) are instant.
- *
- * URL options: &refresh=1 (skip the cache)
- *
- * Sections: 1 config · 2 company calendar · 3 engine (port of engine.py / scorecard.py /
- * personal.py, parity-tested value-for-value) · 4 page (generated from personal.py) ·
- * 5 Suitelet (SuiteQL, lookups, access, cache).
+ * Roster, pods, targets, row notes and the operating calendar live in the bundled ENGINE
+ * and CAL blocks below -- edit them there (search for "rosters" and "TARGETS").
  */
-define(['N/query', 'N/runtime', 'N/file', 'N/cache', 'N/url', 'N/log'],
-function (query, runtime, file, cache, url, log) {
-
-    // ===================================================================== 1. CONFIG
-    // Roles that get the rep dropdown (internal ids from Setup > Users/Roles > Manage Roles):
-    // 3 Administrator · 1174 GPI - CEO · 1028 GPI - COO · 1029 GPI - Sales Manager
-    var MANAGER_ROLES = [3, 1174, 1028, 1029];
-
-    // ---- Retention (rows #17i/#17j/#17k), computed live on the retention system's own
-    // rules — a port of process_pod.py, parity-tested customer by customer.
-    // Retention is computed per POD, as the retention dashboards are: who owns a merged
-    // account name and which accounts count as "strategic" both depend on the whole pod.
-    // Keep in step with the POD REGISTRY in the retention-pod skill.
-    var RET_PODS = [
-        { name: 'Fay pod',   ids: [749, 496615, 1006783] },     // Fay, Taylor, Gianna
-        { name: 'Mendy pod', ids: [8, 21, 317501] },            // Mendy, Renee, Sruly
-        { name: 'Riki',      ids: [20] }                        // Riki standalone
-    ];
-    // Account exceptions — snooze / note / transferred. Copied from the retention-pod
-    // skill's GLOBAL ACCOUNT EXCEPTIONS (Sara, 2026-10-05). This list is DATA: when Sara
-    // changes it there, change it here. A snooze without BOTH a reactivate date and a
-    // reason is not a snooze — it is treated as a note, exactly as the retention system does.
-    var RET_EXCEPTIONS = [
-        {
-                "name": "Mario Badescu",
-                "owner": "Mendy Eagle",
-                "type": "snooze",
-                "until": "2026-12-31",
-                "reason": "Large order last year; expected to reorder around year-end."
-        },
-        {
-                "name": "SMM Holdings LLC",
-                "owner": "Mendy Eagle",
-                "type": "snooze",
-                "until": null,
-                "reason": "$77K blanket PO draws down over time (false decline)."
-        },
-        {
-                "name": "Oh Nuts",
-                "owner": "Mendy Eagle",
-                "type": "snooze",
-                "until": null,
-                "reason": "$20K blanket PO, same false-decline mechanism."
-        },
-        {
-                "name": "AMR Management",
-                "owner": "Mendy Eagle",
-                "type": "snooze",
-                "until": null,
-                "reason": "Company closed down."
-        },
-        {
-                "name": "FAROUK Systems",
-                "owner": "Mendy Eagle",
-                "type": "snooze",
-                "until": "2026-08-31",
-                "reason": "Blanket PO; new one to be arranged, then it resurfaces."
-        },
-        {
-                "name": "Spice Kingdom",
-                "owner": "Mendy Eagle",
-                "type": "snooze",
-                "until": "2026-09-30",
-                "reason": "Still has stock from last order."
-        },
-        {
-                "name": "Richard Bauer & Co.",
-                "owner": "Mendy Eagle",
-                "type": "note",
-                "until": null,
-                "reason": "Genuinely declining for a real reason — reseller's end customer reduced usage. New lower baseline."
-        },
-        {
-                "name": "Robin Industries",
-                "owner": "Renee Goldenberg",
-                "type": "snooze",
-                "until": "2026-10-15",
-                "reason": "Overstocked; resurfaces mid-October."
-        },
-        {
-                "name": "Bag Factory",
-                "owner": "Renee Goldenberg",
-                "type": "snooze",
-                "until": null,
-                "reason": "OK to be lost — cheaper backup supplier."
-        },
-        {
-                "name": "Crown Staple",
-                "owner": "Renee Goldenberg",
-                "type": "snooze",
-                "until": null,
-                "reason": "OK to be lost — lost on price."
-        },
-        {
-                "name": "Wilmington Fibre",
-                "owner": "Renee Goldenberg",
-                "type": "snooze",
-                "until": null,
-                "reason": "Deprioritized — ceiling ~$300-600."
-        },
-        {
-                "name": "Ken Craft",
-                "owner": "Renee Goldenberg",
-                "type": "snooze",
-                "until": null,
-                "reason": "Long-dormant; Renee's call."
-        },
-        {
-                "name": "Tara & Sons",
-                "owner": "Renee Goldenberg",
-                "type": "snooze",
-                "until": null,
-                "reason": "Low-priority pile."
-        },
-        {
-                "name": "Matachi",
-                "owner": "Renee Goldenberg",
-                "type": "snooze",
-                "until": null,
-                "reason": "Explicitly told not to reach out."
-        },
-        {
-                "name": "Smith & Warren",
-                "owner": "Renee Goldenberg",
-                "type": "note",
-                "until": null,
-                "reason": "Real cadence ~5-7 months, not 3. Don't chase as overdue."
-        },
-        {
-                "name": "Precision Resource",
-                "owner": "Renee Goldenberg",
-                "type": "note",
-                "until": null,
-                "reason": "Real cadence ~6 months, not 4."
-        },
-        {
-                "name": "Lions Services",
-                "owner": "Fay Singer",
-                "type": "note",
-                "until": null,
-                "reason": "Orders every ~2.5 months; the extra spot order was a one-off."
-        },
-        {
-                "name": "Tedder Industries",
-                "owner": "Fay Singer",
-                "type": "snooze",
-                "until": "2026-10-01",
-                "reason": "Ordered extra to last longer; expected Fall 2026."
-        },
-        {
-                "name": "The Smart Group",
-                "owner": "Fay Singer",
-                "type": "snooze",
-                "until": null,
-                "reason": "Now orders through Bizink."
-        },
-        {
-                "name": "Schoolhouse Supplies",
-                "owner": "Fay Singer",
-                "type": "snooze",
-                "until": "2027-06-01",
-                "reason": "Stocked until summer 2027."
-        },
-        {
-                "name": "Selkirk Sport",
-                "owner": "Fay Singer",
-                "type": "snooze",
-                "until": "2026-10-01",
-                "reason": "Will reorder Fall 2026."
-        },
-        {
-                "name": "Tri Pro Graphics & Packaging",
-                "owner": "Fay Singer",
-                "type": "transferred",
-                "until": null,
-                "reason": "End customer moved the business; regained via another reseller."
-        }
-    ];
-
-    // ===================================================================== 2. CALENDAR
-    // Carried over as data from the ticket dashboard's calendar.json (calendar_rules.py).
-    // Do NOT hand-edit and do NOT derive a second calendar.
-    var CAL, E, PAGE, RET, INIT_ERR = null;
-    /** All setup runs on first request, inside error handling, so nothing can fail while NetSuite loads the file. */
-    function init(at) {
-    if (E) return;
-    at('init: calendar');
-    CAL = (function () {
+define(['N/query', 'N/search', 'N/runtime', 'N/cache', 'N/url', 'N/format', 'N/log'],
+function (query, search, runtime, cache, url, format, log) {
+    // ================================================================== bundled modules
+    // Everything the page needs lives in this one file: the operating calendar, the
+    // scorecard engine and the page renderer. No other script, file or HTML is loaded.
+    var CAL = (function () {
     return {
 "timezone": "America/New_York",
 "week": {
@@ -991,13 +809,11 @@ function (query, runtime, file, cache, url, log) {
 };
 })();
 
-    // ===================================================================== 3. ENGINE
-    at('init: engine');
-    E = (function (CAL) {
+    var ENGINE = (function (CAL) {
 
     // ------------------------------------------------------------ rosters
     // Every identity record per rep. Resolved against message.entity/author, not
-    // employee — several reps send mail under a Contact or CustJob record.
+    // employee \u2014 several reps send mail under a Contact or CustJob record.
     var IDS = {
         Fay: [749, 74925, 709177],
         Mendy: [8, 49875, 54892],
@@ -1056,9 +872,13 @@ function (query, runtime, file, cache, url, log) {
     var TICKET_HOLDERS = ['Moshe', 'Sruly', 'Taylor', 'Gianna'];
     var NO_RETENTION = { Moshe: 1 };
     var TARGETS = { Fay: 64583, Mendy: 58333, Riki: 16607, Renee: 29000 };
-    var STALE = 10;           // business days untouched before a ticket counts as stalled
+    var STALE = 10;
+    var HVT = { Evergreen: 6000, Mendy: 11000 };           // business days untouched before a ticket counts as stalled
     // Row notes that describe the population rather than the number. Edit here.
-    var NOTE = { Renee: 'on paid family leave for this window — rows are blank, not zero' };
+    var NOTE = { Renee: 'on paid family leave for this window \u2014 rows are blank, not zero' };
+    var RETENTION_EXTRA = {
+        Gianna: ' Gianna\u2019s book is empty \u2014 she joined in August, so 0.0 is an empty state, not a result.'
+    };
     var ACT = { 1: 'Sales follow-up', 2: 'Credit needed', 3: 'Replacement needed', 4: 'Operations review' };
     var STN = { 1: 'New', 3: 'Escalated', 4: 'Re-Opened', 6: 'Awaiting customer',
         7: 'Customer responded', 9: 'Reviewing' };
@@ -1099,51 +919,11 @@ function (query, runtime, file, cache, url, log) {
     function utcToEtDst(ms) { return ms - (isEDT(ms) ? 4 : 5) * HOUR; }
     function utcToEtFixed(ms) { return ms - 4 * HOUR; }      // the Python's rule; parity tests only
 
-    // ---- any viewer's time zone, without relying on Intl --------------------------
-    // [standard offset in hours, follows US daylight-saving rules]
-    var ZONES = {
-        'America/New_York': [-5, 1, 'ET'], 'America/Detroit': [-5, 1, 'ET'], 'US/Eastern': [-5, 1, 'ET'],
-        'America/Indiana/Indianapolis': [-5, 1, 'ET'], 'America/Kentucky/Louisville': [-5, 1, 'ET'],
-        'America/Chicago': [-6, 1, 'CT'], 'US/Central': [-6, 1, 'CT'],
-        'America/Denver': [-7, 1, 'MT'], 'US/Mountain': [-7, 1, 'MT'], 'America/Phoenix': [-7, 0, 'MST'],
-        'America/Los_Angeles': [-8, 1, 'PT'], 'US/Pacific': [-8, 1, 'PT'],
-        'America/Anchorage': [-9, 1, 'AKT'], 'Pacific/Honolulu': [-10, 0, 'HST'],
-        'America/Puerto_Rico': [-4, 0, 'AST'], 'UTC': [0, 0, 'UTC'], 'GMT': [0, 0, 'GMT'], 'Etc/UTC': [0, 0, 'UTC'],
-        'Asia/Karachi': [5, 0, 'PKT'], 'Asia/Kolkata': [5.5, 0, 'IST'], 'Asia/Calcutta': [5.5, 0, 'IST'],
-        'Asia/Manila': [8, 0, 'PHT']
-    };
-    /**
-     * A converter between UTC and one zone's wall clock. Zones not in the table use the
-     * fixed offset NetSuite reports for the session right now (fallbackMin), and say so.
-     */
-    function zone(tz, fallbackMin) {
-        var z = ZONES[tz];
-        if (!z) {
-            var off = (fallbackMin || 0) * MIN;
-            return { known: false, label: tz || 'UTC', fromUtc: function (u) { return u + off; },
-                toUtc: function (n) { return n - off; } };
-        }
-        var std = z[0] * HOUR, dst = !!z[1];
-        function inDst(u) {
-            if (!dst) return false;
-            var y = new Date(u).getUTCFullYear();
-            return u >= nthSunday(y, 2, 2) + 2 * HOUR - std && u < nthSunday(y, 10, 1) + 2 * HOUR - (std + HOUR);
-        }
-        return {
-            known: true, label: z[2],
-            fromUtc: function (u) { return u + std + (inDst(u) ? HOUR : 0); },
-            toUtc: function (n) { var u = n - std - HOUR; return inDst(u) ? u : n - std; }
-        };
-    }
-    function fmtSec(ms) { return fmtMin(ms) + ':' + pad(new Date(ms).getUTCSeconds()); }
-
     // Python's round(): half-to-even on the exact binary value.
     function pyRound(x, nd) {
         if (x == null || !isFinite(x)) return x;
         nd = nd || 0;
-        var neg = x < 0, s, dot;
-        try { s = Math.abs(x).toFixed(30); } catch (e) { s = Math.abs(x).toFixed(20); }
-        dot = s.indexOf('.');
+        var neg = x < 0, s = Math.abs(x).toFixed(30), dot = s.indexOf('.');
         var ip = s.slice(0, dot), fp = s.slice(dot + 1);
         var keep = ip + fp.slice(0, nd), rest = fp.slice(nd);
         var up;
@@ -1229,8 +1009,8 @@ function (query, runtime, file, cache, url, log) {
     function weekLabel(w) {
         var a = new Date(P(w[0])), b = new Date(P(w[1]));
         if (a.getUTCMonth() === b.getUTCMonth())
-            return a.getUTCDate() + '–' + b.getUTCDate() + ' ' + MON[b.getUTCMonth()];
-        return a.getUTCDate() + ' ' + MON[a.getUTCMonth()] + '–' + b.getUTCDate() + ' ' + MON[b.getUTCMonth()];
+            return a.getUTCDate() + '\u2013' + b.getUTCDate() + ' ' + MON[b.getUTCMonth()];
+        return a.getUTCDate() + ' ' + MON[a.getUTCMonth()] + '\u2013' + b.getUTCDate() + ' ' + MON[b.getUTCMonth()];
     }
     /** A week with no business minutes at all is a closure week: blank, never zero. */
     function closedWeeks(weeks) {
@@ -1284,7 +1064,7 @@ function (query, runtime, file, cache, url, log) {
     function isOOO(subj) { return classify(subj)[1] === 'Out-of-office auto-reply'; }
 
     // Reply prefixes in every language seen in this mailbox, plus Exchange's tags.
-    var PREFIX = /^\s*(re|fw|fwd|aw|tr|res|rif|sv|vs|vb|antw|回复|答复|轉寄|转发|回覆)\s*[:：]\s*/i;
+    var PREFIX = /^\s*(re|fw|fwd|aw|tr|res|rif|sv|vs|vb|antw|\u56de\u590d|\u7b54\u590d|\u8f49\u5bc4|\u8f6c\u53d1|\u56de\u8986)\s*[:\uff1a]\s*/i;
     var TAG = /^\s*[\[\{\(]\s*(external|extern|ext|caution|suspected spam)\s*[\]\}\)]\s*/i;
     // A quote / order / invoice reference is a far stronger thread key than a subject.
     var REF = /\b(QT\d{3,}|SO\d{3,}|INV\d{6,}|OPP\d{3,})\b/i;
@@ -1304,12 +1084,8 @@ function (query, runtime, file, cache, url, log) {
         return m.entity + '\u0001' + (r ? 'ref:' + r[1].toUpperCase() : norm(m.subject));
     }
 
-    // Built at runtime (not as a literal) so an engine without Unicode property escapes
-    // falls back instead of failing to load the whole script.
-    var EMAIL_RE;
-    try { EMAIL_RE = new RegExp('[\\p{L}\\p{N}_.+-]+@[\\p{L}\\p{N}_-]+\\.[\\p{L}\\p{N}_.]{2,}', 'gu'); }
-    catch (e) { EMAIL_RE = /[A-Za-z0-9_.+\-\u00C0-\uFFFF]+@[A-Za-z0-9_\-\u00C0-\uFFFF]+\.[A-Za-z0-9_.\u00C0-\uFFFF]{2,}/g; }
-    /** Subjects carry email addresses — customers' and our own shared mailboxes. Mask them. */
+    var EMAIL_RE = /[A-Za-z0-9_.+-]+@[A-Za-z0-9_-]+\.[A-Za-z0-9_.]{2,}/g;
+    /** Subjects carry email addresses \u2014 customers' and our own shared mailboxes. Mask them. */
     function safe(t) { return String(t || '').replace(EMAIL_RE, '[address]'); }
 
     function money0(v) {                     // Python f"${v:,.0f}"
@@ -1359,7 +1135,7 @@ function (query, runtime, file, cache, url, log) {
         var WEEKS = opts.weeks || weeksEnding(today);
         var toEt = opts.fixedUtcOffset ? utcToEtFixed : utcToEtDst;
         // The last moment the data can see. A response window that has not elapsed
-        // before this cannot be scored as a miss — it has not had its time yet.
+        // before this cannot be scored as a miss \u2014 it has not had its time yet.
         var CUTOFF = P(opts.dataCutoff);
         var NOW = P(opts.now);                                 // open-backlog clock
         var AGE_FROM = P(opts.quoteAgeFrom || today);
@@ -1455,7 +1231,7 @@ function (query, runtime, file, cache, url, log) {
             }
         });
 
-        // Second pass — coverage. A reply under a new subject breaks the thread key
+        // Second pass \u2014 coverage. A reply under a new subject breaks the thread key
         // while the customer plainly heard back; re-check against that customer's
         // whole outbound stream within two business days, and LABEL it.
         var outByCust = groupBy(msgs.filter(function (m) {
@@ -1547,7 +1323,8 @@ function (query, runtime, file, cache, url, log) {
         var GRACE = 90 * MIN, AUTO_GAP = 15 * MIN;
         custs.forEach(function (c) {
             var cr = P(c.created), w = weekof(cr);
-            if (w == null || c.entitystatus === 22) return;                 // 22 = Spam
+            if (c.entitystatus === 22) return;                              // 22 = Spam
+            // Leads outside the four weeks still count for the 30/90-day windows.
             var owner = REP[c.salesrep] || null, start = clockStart(cr);
             var ts = (touch.get(c.id) || []).filter(function (t) { return t[1] >= cr - GRACE; });
             var first = ts.length ? ts[0] : null;
@@ -1604,24 +1381,27 @@ function (query, runtime, file, cache, url, log) {
                 created: cut(o.created, 16), trandate: o.trandate, status: o.status });
         });
 
-        // New customers: a record whose FIRST EVER order (customer.firstorderdate) falls in
-        // the window. Attributed the same way the lead denominator is: customer.salesrep
-        // first, then the rep on the first order. High impact is DERIVED (the NetSuite field
-        // is unpopulated): first order annualised against the pod's threshold.
-        var HVT = { Evergreen: 6000, Mendy: 11000 };
-        var firstOrd = {};
-        sortBy(od, function (o) { return o.trandate; }).forEach(function (o) { if (!(o.cust in firstOrd)) firstOrd[o.cust] = o; });
+        // A new customer is a record whose FIRST EVER order (customer.firstorderdate)
+        // falls in the window. Attributed the SAME way as the lead denominator:
+        // customer.salesrep first, then the rep on the first order.
+        var firstOrder = {};
+        sortBy(od, function (o) { return o.trandate; }).forEach(function (o) {
+            if (!(o.cust in firstOrder)) firstOrder[o.cust] = o;
+        });
         var nc = [];
         custs.forEach(function (c) {
             if (!c.firstorder) return;
-            var w = weekof(P(c.firstorder + ' 12:00:00'));
+            var w = weekofD(String(c.firstorder).slice(0, 10));
             if (w == null) return;
-            var fo = firstOrd[c.id] || null;
-            var rep = REP[c.salesrep] || (fo ? fo.rep : null) || null;
-            var pod = POD_OF[rep] || null, val = fo ? fo.value : 0;
-            nc.push({ kind: 'newcust', cust: c.id, week: w, rep: rep, pod: pod, first_order: val,
-                web: REP[c.salesrep] == null, order_no: fo ? fo.no : null, order_id: fo ? fo.id : null,
-                firstorder: c.firstorder, flagged: c.hvtflag === 'T',
+            var fo = firstOrder[c.id] || null;
+            var web = REP[c.salesrep] == null;
+            var rep = REP[c.salesrep] || (fo ? fo.rep : null);
+            var pod = rep ? (POD_OF[rep] || null) : null;
+            var val = fo ? fo.value : 0;
+            nc.push({ kind: 'newcust', cust: c.id, week: w, rep: rep, pod: pod, first_order: val, web: web,
+                order_no: fo ? fo.no : null, order_id: fo ? fo.id : null, firstorder: String(c.firstorder).slice(0, 10),
+                flagged: c.hvtflag === 'T',
+                // HVT field is unpopulated in NetSuite, so this is DERIVED.
                 hvt: !!(pod && val * 12 >= HVT[pod]), annualised: val * 12 });
         });
 
@@ -1650,6 +1430,7 @@ function (query, runtime, file, cache, url, log) {
         // Idle = nothing has happened to the record; unaffected by WHERE a reply was filed.
         open.forEach(function (r) {
             r._who = OWN[r.assigned] || null;
+            r._label = r._who || (r.assigned == null ? 'nobody' : 'off roster');
             r._idle = pyRound(bmin(P(r.touched), NOW) / 480, 1);
             r._age = pyRound(bmin(P(r.created), NOW) / 480, 1);
             var o = r.last_out_utc ? toEt(P(r.last_out_utc)) : null;
@@ -1657,89 +1438,47 @@ function (query, runtime, file, cache, url, log) {
             r._ball = !(r.out_n || 0) ? 'no reply on the ticket'
                 : (i != null && o != null && i > o) ? 'customer came back'
                     : r.status === 6 ? 'waiting on the customer' : 'with you';
+            // scorecard.py words the same four states for the team view
+            r._ballT = !(r.out_n || 0) ? 'never replied to on the ticket'
+                : (i != null && o != null && i > o) ? 'customer came back'
+                    : r.status === 6 ? 'waiting on the customer' : 'with us';
         });
 
         em.forEach(function (o) { delete o._t; });
+        function outc(k) { return em.filter(function (e) { return e.outcome === k; }); }
+
+        // ---- order accuracy inputs: issue-tagged tickets + every order raised ----
+        var tagged = (data.tagCases || data.cases || []).map(function (c) {
+            return { id: num(c.id), casenumber: c.casenumber, title: c.title, issue: num(c.issue), sub: num(c.sub),
+                assigned: num(c.assigned), status: num(c.status), category: num(c.category), created: c.created };
+        }).filter(function (x) { return x.issue && x.category !== 8 && x.status !== 10; });
+        var ordersAll = (data.ordersAll || []).map(function (o) {
+            return { id: num(o.id), tranid: o.tranid, status: o.status, created: o.created };
+        }).filter(function (o) { return o.status !== 'X'; });
+        var catchall = (data.catchall || []).map(function (x) {
+            return { id: num(x.id), title: x.title, dom: x.dom || '', status: num(x.status), category: num(x.category),
+                created: x.created };
+        }).filter(function (x) { return !(x.category === 8 || x.status === 10); });
+
         return {
-            weeks: WEEKS, email: em, ticket: tk, lead: ld, quote: qt, order: od, call: cl6, newcust: nc,
-            rich: rich, callWhen: callWhen, open: open, revenue: rev,
-            unanswered: em.filter(function (e) { return e.outcome === 'no_reply' && e.week != null; })
+            weeks: WEEKS, email: em, ticket: tk, lead: ld, quote: qt, order: od, call: cl6,
+            rich: rich, callWhen: callWhen, open: open, revenue: rev, newcust: nc,
+            unanswered: outc('no_reply'), thread_gap: outc('answered_other_thread'),
+            offroster: outc('answered_off_roster'), colleague: outc('answered_colleague'),
+            untraceable: tk.filter(function (t) { return t.in_denom && t.rep == null && CATCHALL[t.cust]; }),
+            real_miss: tk.filter(function (t) { return t.in_denom && t.rep == null && !CATCHALL[t.cust]; }),
+            tagged: tagged, ordersAll: ordersAll, catchall: catchall, domCust: data.domCust || {}
         };
     }
 
     // =====================================================================
-    //  rows — the individual-level scorecard rows (scorecard.py order)
+    //  rows \u2014 the individual-level scorecard rows (scorecard.py order)
     // =====================================================================
     function DAYF(f) { return function (x) { return cut(x[f] || '', 10); }; }
     function Opct(items, datef, okf) { return items.map(function (x) { return [datef(x), okf(x) ? 1 : 0, 1]; }); }
     function Ocount(items, datef) { return items.map(function (x) { return [datef(x), 1, 0]; }); }
     function Osum(items, datef, amtf) { return items.map(function (x) { return [datef(x), amtf(x), 0]; }); }
     function series(fn) { return [0, 1, 2, 3].map(fn); }
-
-    /**
-     * Rows #17i/#17j/#17k. retention is the computed figures, 'pending' while they are
-     * still being worked out (the page fills them in by itself), or null if they failed.
-     */
-    function retentionRows(r, retention) {
-        var rows = [];
-        var level = REPS.indexOf(r) >= 0 ? 'individual' : (OTHER.indexOf(r) >= 0 ? 'measured' : null);
-        if (!level || NO_RETENTION[r]) return rows;
-        function add(mid, name, target, unit, weekly, o) {
-            o = o || {};
-            rows.push({ mid: mid, name: name, target: target, unit: unit, owner: r, level: level,
-                weekly: weekly, invert: !!o.invert, detail: o.detail || '', note: o.note || '',
-                drill: o.drill || null, obs: o.obs !== undefined ? o.obs : null, mode: o.mode || null });
-        }
-        if (retention === 'pending') {
-            var wait = 'Calculating from NetSuite — this fills in by itself in a moment.';
-            add('#17i', 'Retention score', 75, '%', [null, null, null, null], { detail: 'This rep’s own book, on the retention system’s formula.', note: wait });
-            add('#17j', 'Proactive check-ins in cadence', 80, '%', [null, null, null, null], { detail: 'Accounts on a proactive rotation whose check-in is on time.', note: wait });
-            add('#17k', 'Accounts overdue a reorder', 0, 'count', [null, null, null, null], { detail: 'Accounts overdue a reorder.', note: wait, invert: true });
-            return rows;
-        }
-        var RET = retention || { THIN_BOOK_MIN: 15 };
-        // #17 Retention — computed live on the retention system's own rules (process_pod.py,
-        // Section 7 Rev 4). Positions, not weekly rates: the four columns repeat one figure.
-        var rv = retention && retention.reps ? retention.reps[FULL[r]] : null;
-        var dash = [null, null, null, null];
-        function rep4(v) { return [v, v, v, v]; }
-        if (rv) {
-            var live = 'Computed live from NetSuite on the retention system’s own rules — one position as of today, '
-                + 'not a weekly rate, so the four columns repeat it rather than pretending to a trend.';
-            var D17i = 'Accounts with 2+ orders and revenue in either of the last two years: 40% share of accounts '
-                + 'retained + 60% share of last year’s revenue retained. Same formula as the retention dashboard.';
-            if (!rv.ma) {
-                // An empty book is an empty state, never a score of zero.
-                add('#17i', 'Retention score', 75, '%', dash.slice(), { detail: D17i,
-                    note: 'No accounts yet — nothing in this book has two orders and revenue in the last two years, '
-                        + 'so there is no score to show. That is an empty state, not a result.' });
-            } else {
-                add('#17i', 'Retention score', 75, '%', rep4(rv.composite), { detail: D17i,
-                    note: live + ' ' + rv.ret + ' of ' + rv.ma + ' scored accounts retained.'
-                        + (rv.thin ? ' Only ' + rv.ma + ' scored accounts — below ' + RET.THIN_BOOK_MIN
-                            + ', one account moves this several points, so it is not comparable with a full book.' : '') });
-            }
-            var cad = rv.on_rotation ? pyRound(rv.cin / rv.on_rotation * 100) : null;
-            add('#17j', 'Proactive check-ins in cadence', 80, '%', rep4(cad), {
-                detail: 'Of the accounts on a proactive check-in rotation (Section 7: every 3, 4 or 6 months by tier '
-                    + 'and ordering rhythm), the share whose last genuine contact — a logged task or real email, '
-                    + 'not order confirmations or AR — is inside that window.',
-                note: rv.on_rotation ? live + ' ' + rv.cin + ' of ' + rv.on_rotation + ' accounts on rotation are in cadence.'
-                    : 'No accounts on a check-in rotation yet, so there is nothing to measure.' });
-            add('#17k', 'Accounts overdue a reorder', 0, 'count', rep4(rv.overdue_n), {
-                detail: 'Accounts past their expected reorder date (median rhythm, or the rep’s own reorder task) by more '
-                    + 'than their grace period — the retention system’s Overdue and Significantly Overdue. Snoozed and '
-                    + 'transferred accounts are excluded.',
-                note: live + (rv.sig_n ? ' ' + rv.sig_n + ' of them significantly overdue.' : ''), invert: true });
-        } else {
-            var why = 'Not available — the retention figures could not be computed for this rep, so this shows a dash rather than a guess.';
-            add('#17i', 'Retention score', 75, '%', dash.slice(), { detail: 'This rep’s own book, on the retention system’s formula.', note: why });
-            add('#17j', 'Proactive check-ins in cadence', 80, '%', dash.slice(), { detail: 'Accounts on a proactive rotation whose check-in is on time.', note: why });
-            add('#17k', 'Accounts overdue a reorder', 0, 'count', dash.slice(), { detail: 'Accounts overdue a reorder.', note: why, invert: true });
-        }
-
-        return rows;
-    }
 
     function rowsFor(r, C, retention, closed) {
         var rows = [];
@@ -1765,7 +1504,7 @@ function (query, runtime, file, cache, url, log) {
             note: NOTE[r] || ''
         });
 
-        // #2 Ticket first reply within 2 hours — support reps only
+        // #2 Ticket first reply within 2 hours \u2014 support reps only
         if (TICKET_ROW.indexOf(r) >= 0) {
             var mine2 = tk.filter(function (x) { return x.in_denom && x.assigned === r; });
             add('#2', '% of tickets first reply within 2 hours', 100, '%', series(function (w) {
@@ -1790,7 +1529,7 @@ function (query, runtime, file, cache, url, log) {
             });
         }
 
-        // #12i Sales $ — not for Taylor, Gianna, Sruly (their $ still count in pod/team)
+        // #12i Sales $ \u2014 not for Taylor, Gianna, Sruly (their $ still count in pod/team)
         if (!NO_SALES[r]) {
             add('#12i', 'Sales $', TARGETS[r] == null ? null : TARGETS[r], '$', series(function (w) {
                 return pyRound((C.revenue[r] || {})[w] || 0);
@@ -1810,28 +1549,28 @@ function (query, runtime, file, cache, url, log) {
             obs: Opct(cl.filter(function (x) { return x.rep === r && x.scored; }),
                 function (x) { return cut(C.callWhen[x.id] || '', 10); }, function (x) { return x.positive; }), mode: 'pct',
             detail: 'AI-scored customer sentiment at the end of the call. Voicemails and no-answers '
-                + 'are excluded — they can never score well.', note: NOTE[r] || ''
+                + 'are excluded \u2014 they can never score well.', note: NOTE[r] || ''
         });
         add('#15n', 'Calls that ended negative', 0, 'count', series(function (w) {
             return cl.filter(function (x) { return x.rep === r && x.week === w && x.negative; }).length;
         }), {
             obs: Ocount(cl.filter(function (x) { return x.rep === r && x.negative; }),
                 function (x) { return cut(C.callWhen[x.id] || '', 10); }), mode: 'count',
-            detail: 'Calls the AI scored as ending on a negative note. Not a verdict on the rep — '
+            detail: 'Calls the AI scored as ending on a negative note. Not a verdict on the rep \u2014 '
                 + 'some calls are a customer arriving angry about something that happened '
                 + 'upstream. Each one is worth opening, which is what the list is for. Read it '
                 + 'with the AI-coverage row: an unscored call cannot show up here.',
             drill: 'calls_negative', invert: true, note: NOTE[r] || ''
         });
 
-        // #15c AI coverage — the integrity check under the sentiment rows
+        // #15c AI coverage \u2014 the integrity check under the sentiment rows
         add('#15c', 'AI coverage of logged calls', 100, '%', series(function (w) {
             var c = rich.filter(function (x) { return x._rep === r && x._week === w; });
             return c.length ? pyRound(c.filter(function (x) { return x.aiproc === 'T'; }).length / c.length * 100) : null;
         }), {
             obs: Opct(rich.filter(function (x) { return x._rep === r && x._week != null; }), DAYF('created'),
                 function (x) { return x.aiproc === 'T'; }), mode: 'pct',
-            detail: 'Share of this rep’s logged calls the AI actually scored. This row exists '
+            detail: 'Share of this rep\u2019s logged calls the AI actually scored. This row exists '
                 + 'because the sentiment rows above are silent about it: an unscored call is '
                 + 'not a neutral call, it is a call with no opinion, and a rep with low '
                 + 'coverage looks clean for the wrong reason. Read the sentiment row only as '
@@ -1839,14 +1578,14 @@ function (query, runtime, file, cache, url, log) {
             drill: 'ai_unscored', note: NOTE[r] || ''
         });
 
-        // #16 Commitments the AI heard on a call — not for Taylor, Gianna, Sruly
+        // #16 Commitments the AI heard on a call \u2014 not for Taylor, Gianna, Sruly
         if (!NO_COMMITMENTS[r]) {
             add('#16', 'Commitments made on calls', null, 'count', series(function (w) {
                 return rich.filter(function (x) { return x._rep === r && x._week === w && ACT[x.action]; }).length;
             }), {
                 obs: Ocount(rich.filter(function (x) { return x._rep === r && ACT[x.action]; }), DAYF('created')),
                 mode: 'count',
-                detail: 'Calls where the AI heard a concrete commitment — a follow-up, a credit, a '
+                detail: 'Calls where the AI heard a concrete commitment \u2014 a follow-up, a credit, a '
                     + 'replacement, an operations review. Not a score: a list of what was promised, '
                     + 'so the L10 can ask whether it happened. Closing these is not yet tracked '
                     + 'anywhere, which is the honest gap.',
@@ -1854,9 +1593,31 @@ function (query, runtime, file, cache, url, log) {
             });
         }
 
-        retentionRows(r, retention).forEach(function (x) { rows.push(x); });
+        // #17 Retention \u2014 carried over from the retention system, never recomputed here
+        var rv = retention && retention.reps ? retention.reps[FULL[r]] : null;
+        var retNote, dash = [null, null, null, null];
+        if (NO_RETENTION[r]) {
+            // Moshe holds tickets, not a book of accounts: no retention rows, as in the Python.
+        } else if (rv) {
+            retNote = retNote_(retention);
+            var tot = (rv.cin || 0) + (rv.cout || 0) + (rv.cno || 0);
+            var cad = tot ? pyRound(rv.cin / tot * 100) : null;
+            add('#17i', 'Retention score', 75, '%', [rv.composite, rv.composite, rv.composite, rv.composite],
+                { detail: 'This rep\u2019s own book, on the retention system\u2019s formula.', note: retNote + (rv.accounts === 0 ? ' ' + FULL[r].split(' ')[0] + '\u2019s book is empty \u2014 no accounts are assigned yet, so 0.0 is an empty state, not a result.' : (rv.accounts == null ? (RETENTION_EXTRA[r] || '') : '')) });
+            add('#17j', 'Proactive check-ins in cadence', 80, '%', [cad, cad, cad, cad],
+                { detail: 'Accounts on a proactive rotation whose check-in is on time.', note: retNote });
+            add('#17k', 'Accounts overdue a reorder', 0, 'count', [rv.overdue_n, rv.overdue_n, rv.overdue_n, rv.overdue_n],
+                { detail: 'Accounts past their expected reorder date with nobody on them.', note: retNote, invert: true });
+        } else {
+            // No honest source -> a dash and a stated reason. Never a hidden row, never a zero.
+            retNote = 'Not available \u2014 the retention figures could not be computed on this load, '
+                + 'so this shows a dash rather than a guess.';
+            add('#17i', 'Retention score', 75, '%', dash.slice(), { detail: 'This rep\u2019s own book, on the retention system\u2019s formula.', note: retNote });
+            add('#17j', 'Proactive check-ins in cadence', 80, '%', dash.slice(), { detail: 'Accounts on a proactive rotation whose check-in is on time.', note: retNote });
+            add('#17k', 'Accounts overdue a reorder', 0, 'count', dash.slice(), { detail: 'Accounts past their expected reorder date with nobody on them.', note: retNote, invert: true });
+        }
 
-        // #18 Open tickets untouched over 10 business days — a live position
+        // #18 Open tickets untouched over 10 business days \u2014 a live position
         if (TICKET_HOLDERS.indexOf(r) >= 0) {
             var n = C.open.filter(function (x) { return x._who === r && x._idle > STALE; }).length;
             add('#18', 'Open tickets untouched over ' + STALE + ' business days', 0, 'count', [n, n, n, n], {
@@ -1876,7 +1637,7 @@ function (query, runtime, file, cache, url, log) {
     }
 
     // =====================================================================
-    //  queues — only this person's own evidence, plus the lists nobody owns
+    //  queues \u2014 only this person's own evidence, plus the lists nobody owns
     // =====================================================================
     function queuesFor(who, C, R, WLAB) {
         // R = resolvers: cname(id), caseNo(id), tranInfo(id) -> {tranid, type}|null, link(kind,id)
@@ -1888,10 +1649,13 @@ function (query, runtime, file, cache, url, log) {
                 if (t && t.tranid) return [t.tranid, L(t.type ? 'type:' + t.type : (String(t.tranid).indexOf('SO') === 0 ? 'order' : 'quote'), x.tran)];
                 return ['Quote/order ' + x.tran, L('any', x.tran)];
             }
-            return ['No ticket — customer record', L('cust', x.cust)];
+            return ['No ticket \u2014 customer record', L('cust', x.cust)];
         }
         var q = {}, uo = {};
-        var un = C.unanswered.filter(function (x) { return x.week != null; });
+        // Every list reaches back as far as its records were pulled; the week column is
+        // blank outside the four scored weeks and the page's date window does the rest.
+        function WK(x) { return x.week != null ? WLAB[x.week] : ''; }
+        var un = C.unanswered;
         var tkOwner = {};
         C.ticket.forEach(function (t) { tkOwner[t.id] = t.assigned; });
         // Yours if it sits on a ticket assigned to you, or you were the last to write to them.
@@ -1899,8 +1663,8 @@ function (query, runtime, file, cache, url, log) {
             return (x['case'] && tkOwner[x['case']] === who) || x.held_by === who;
         });
         q.unanswered = {
-            title: 'Customer email with no reply — yours to pick up',
-            why: 'Inbound mail with nothing going back out, on an account you are holding — '
+            title: 'Customer email with no reply \u2014 yours to pick up',
+            why: 'Inbound mail with nothing going back out, on an account you are holding \u2014 '
                 + 'either the ticket is assigned to you, or you were the last person to write '
                 + 'to that customer. Open each one. Some will turn out to have been answered '
                 + 'from Outlook or filed on the quote, which the measurement cannot see; those '
@@ -1909,7 +1673,7 @@ function (query, runtime, file, cache, url, log) {
             cols: ['Week', 'Received', 'Customer', 'Subject', 'Record', 'Open'],
             rows: sortBy(mine, function (y) { return y.in_at; }, true).map(function (x) {
                 var ro = recordOf(x);
-                return [WLAB[x.week], x.in_at, R.cname(x.cust), cut(safe(x.subject), 58), ro[0], ro[1]];
+                return [WK(x), x.in_at, R.cname(x.cust), cut(safe(x.subject), 58), ro[0], ro[1]];
             })
         };
 
@@ -1917,10 +1681,10 @@ function (query, runtime, file, cache, url, log) {
         q.leads = {
             title: 'Leads you have not contacted',
             why: 'A new lead assigned to you with no call and no outbound email. Contact means '
-                + 'the customer heard from you — raising a quote or an opportunity does not count.',
+                + 'the customer heard from you \u2014 raising a quote or an opportunity does not count.',
             cols: ['Week', 'Created', 'Lead', 'Any work done?', 'Open'],
             rows: sortBy(lu, function (y) { return y.created; }, true).map(function (x) {
-                return [WLAB[x.week], x.created, R.cname(x.cust),
+                return [WK(x), x.created, R.cname(x.cust),
                     x.work_mins != null ? x.work_type + ' raised' : 'nothing yet', L('cust', x.cust)];
             })
         };
@@ -1930,11 +1694,11 @@ function (query, runtime, file, cache, url, log) {
             q.backlog = {
                 title: 'Your open tickets',
                 why: 'Everything assigned to you that is still open, longest untouched first. '
-                    + '"Idle" means nothing has happened to the ticket at all — no reply, no status '
+                    + '"Idle" means nothing has happened to the ticket at all \u2014 no reply, no status '
                     + 'change, no note. Some of these will be work you finished and never closed; '
                     + 'those still need closing, because an open ticket is a promise the system '
                     + 'thinks is outstanding. Where it says the customer came back, check before '
-                    + 'you trust it — if you answered from the quote or the order, this cannot see it.',
+                    + 'you trust it \u2014 if you answered from the quote or the order, this cannot see it.',
                 cols: ['Idle (bd)', 'Age (bd)', 'Opened', 'Status', 'Where the ball is', 'Customer', 'Subject', 'Open'],
                 rows: sortBy(op, function (y) { return -y._idle; }).map(function (x) {
                     return [x._idle, x._age, cut(x.created, 10), STN[x.status] != null ? STN[x.status] : x.status,
@@ -1948,16 +1712,16 @@ function (query, runtime, file, cache, url, log) {
             q.neg_calls = {
                 title: 'Your calls that ended on a negative note',
                 why: 'The AI scored the customer as still unhappy at the end of the call. That is '
-                    + 'not automatically a mark against you — plenty of these are someone arriving '
+                    + 'not automatically a mark against you \u2014 plenty of these are someone arriving '
                     + 'angry about something that happened upstream. They are here so you can open '
                     + 'them, and so nothing gets closed out while the customer is still annoyed.',
                 cols: ['Week', 'Logged', 'Customer', 'Subject', 'Open call'],
                 rows: sortBy(neg, function (y) { return y.week; }, true).map(function (x) {
-                    return [WLAB[x.week], C.callWhen[x.id] || '', R.cname(x.cust), cut(safe(x.title), 58), L('call', x.id)];
+                    return [WK(x), C.callWhen[x.id] || '', R.cname(x.cust), cut(safe(x.title), 58), L('call', x.id)];
                 })
             };
         }
-        // AI-coverage gaps are a system issue for Sara, not a rep worklist — not here.
+        // AI-coverage gaps are a system issue for Sara, not a rep worklist \u2014 not here.
 
         var mytk = C.ticket.filter(function (x) { return x.assigned === who && x.in_denom; });
         if (mytk.length) {
@@ -1965,11 +1729,11 @@ function (query, runtime, file, cache, url, log) {
             if (slow.length) q.tk_slow = {
                 title: 'Your tickets where the first reply took over 2 business hours',
                 why: 'The ticket got an answer, just not inside the target. Sorted slowest '
-                    + 'first. Worth a look for a pattern — one bad day reads very differently '
+                    + 'first. Worth a look for a pattern \u2014 one bad day reads very differently '
                     + 'from the same type of ticket always running long.',
                 cols: ['Week', 'Opened', 'Business hrs to reply', 'Customer', 'Subject', 'Open ticket'],
                 rows: sortBy(slow, function (y) { return -y.reply_mins; }).map(function (x) {
-                    return [WLAB[x.week], cut(x.created, 16), pyRound(x.reply_mins / 60, 1),
+                    return [WK(x), cut(x.created, 16), pyRound(x.reply_mins / 60, 1),
                         R.cname(x.cust), cut(safe(x.title), 52), L('case', x.id)];
                 })
             };
@@ -1977,13 +1741,13 @@ function (query, runtime, file, cache, url, log) {
             if (nore.length) q.tk_noreply = {
                 title: 'Your tickets with no reply logged on the ticket',
                 why: 'Nothing was filed against these tickets. Plenty will have been answered '
-                    + 'from Outlook or on the quote — that is exactly the point of showing '
+                    + 'from Outlook or on the quote \u2014 that is exactly the point of showing '
                     + 'them to you rather than scoring you on them. Where you did answer, the '
                     + 'fix is to reply from the ticket so it is on the record; where you did '
-                    + 'not, it is still open on the customer’s side.',
+                    + 'not, it is still open on the customer\u2019s side.',
                 cols: ['Week', 'Opened', 'Customer', 'Subject', 'Open ticket'],
                 rows: sortBy(nore, function (y) { return y.created; }, true).map(function (x) {
-                    return [WLAB[x.week], cut(x.created, 16), R.cname(x.cust), cut(safe(x.title), 58), L('case', x.id)];
+                    return [WK(x), cut(x.created, 16), R.cname(x.cust), cut(safe(x.title), 58), L('case', x.id)];
                 })
             };
             var sres = mytk.filter(function (x) { return x.resolve_mins != null && x.resolve_mins > 960; });
@@ -1994,7 +1758,7 @@ function (query, runtime, file, cache, url, log) {
                     + 'ones can be told apart from the stuck ones.',
                 cols: ['Week', 'Opened', 'Business days to close', 'Customer', 'Subject', 'Open ticket'],
                 rows: sortBy(sres, function (y) { return -y.resolve_mins; }).map(function (x) {
-                    return [WLAB[x.week], cut(x.created, 16), pyRound(x.resolve_mins / 480, 1),
+                    return [WK(x), cut(x.created, 16), pyRound(x.resolve_mins / 480, 1),
                         R.cname(x.cust), cut(safe(x.title), 52), L('case', x.id)];
                 })
             };
@@ -2003,40 +1767,42 @@ function (query, runtime, file, cache, url, log) {
                 title: 'Your tickets sitting on a catch-all customer record',
                 why: 'These are on the Anonymous or Royal Bag record rather than the real '
                     + 'customer, because NetSuite could not match the sender to a contact. '
-                    + 'Nothing you did — but while a ticket sits on a bucket, a reply filed '
+                    + 'Nothing you did \u2014 but while a ticket sits on a bucket, a reply filed '
                     + 'anywhere other than that exact ticket cannot be matched back to it, so '
                     + 'these can never be scored fairly either way. Reassigning one to the '
                     + 'right customer fixes it for good.',
                 cols: ['Week', 'Opened', 'Customer', 'Subject', 'Open ticket'],
                 rows: sortBy(ct, function (y) { return y.created; }, true).map(function (x) {
-                    return [WLAB[x.week], cut(x.created, 16), R.cname(x.cust), cut(safe(x.title), 58), L('case', x.id)];
+                    return [WK(x), cut(x.created, 16), R.cname(x.cust), cut(safe(x.title), 58), L('case', x.id)];
                 })
             };
         }
 
         // ---- nobody owns these: identical on every file ----
-        var nolead = C.lead.filter(function (x) { return x.week != null && x.owner == null && x.resp_mins == null; });
+        var nolead = C.lead.filter(function (x) { return x.owner == null && x.resp_mins == null; });
         if (nolead.length) uo.u_leads = {
             title: 'Leads that arrived with no rep on them',
             why: 'A lead with no sales rep cannot be chased, because nobody is accountable '
-                + 'for it. These are not assigned to you — they are here because they are '
+                + 'for it. These are not assigned to you \u2014 they are here because they are '
                 + 'assigned to no one, and they will sit until somebody claims them.',
             cols: ['Week', 'Created', 'Lead', 'Any work done?', 'Open'],
             rows: sortBy(nolead, function (y) { return y.created; }, true).map(function (x) {
-                return [WLAB[x.week], x.created, R.cname(x.cust),
+                return [WK(x), x.created, R.cname(x.cust),
                     x.work_mins != null ? x.work_type + ' raised' : 'nothing at all', L('cust', x.cust)];
             })
         };
-        var noown = C.open.filter(function (x) { return x.assigned == null; });
+        // _who is null catches both: no assignee at all, and held by someone off the roster.
+        var noown = C.open.filter(function (x) { return x._who == null; });
         if (noown.length) uo.u_tickets = {
-            title: 'Open tickets with nobody assigned',
-            why: 'Open, ageing, and belonging to no one. Claim anything here that is yours — '
-                + 'the longer it sits the more likely the customer has already chased it '
-                + 'somewhere else.',
-            cols: ['Idle (bd)', 'Age (bd)', 'Opened', 'Status', 'Where the ball is', 'Customer', 'Subject', 'Open'],
+            title: 'Open tickets nobody on the team owns',
+            why: 'Open, ageing, and belonging to no one on this board. Most have no assignee '
+                + 'at all; a few are assigned to someone off the sales roster, shown as \u201coff roster\u201d. '
+                + 'Claim anything here that is yours \u2014 the longer it sits the more likely the '
+                + 'customer has already chased it somewhere else.',
+            cols: ['Idle (bd)', 'Age (bd)', 'Opened', 'Status', 'Assigned to', 'Where the ball is', 'Customer', 'Subject', 'Open'],
             rows: sortBy(noown, function (y) { return -y._idle; }).map(function (x) {
                 return [x._idle, x._age, cut(x.created, 10), STN[x.status] != null ? STN[x.status] : x.status,
-                    x._ball, R.cname(x.company), cut(safe(x.title), 52), L('case', x.id)];
+                    x._label, x._ball, R.cname(x.company), cut(safe(x.title), 52), L('case', x.id)];
             })
         };
         var noheld = un.filter(function (x) { return !x.held_by && !(x['case'] && tkOwner[x['case']]); });
@@ -2048,27 +1814,27 @@ function (query, runtime, file, cache, url, log) {
             cols: ['Week', 'Received', 'Customer', 'Subject', 'Record', 'Open'],
             rows: sortBy(noheld, function (y) { return y.in_at; }, true).map(function (x) {
                 var ro = recordOf(x);
-                return [WLAB[x.week], x.in_at, R.cname(x.cust), cut(safe(x.subject), 58), ro[0], ro[1]];
+                return [WK(x), x.in_at, R.cname(x.cust), cut(safe(x.subject), 58), ro[0], ro[1]];
             })
         };
 
-        var qs = C.quote.filter(function (x) { return x.rep === who && x.week != null && !x.sent; });
+        var qs = C.quote.filter(function (x) { return x.rep === who && !x.sent; });
         q.quotes_unsent = {
             title: 'Quotes you raised that never went out',
             why: 'The quote exists in NetSuite but no email carrying it reached the customer. '
                 + 'Work that was done and did not land.',
             cols: ['Week', 'Quote', 'Created', 'Value', 'Age (days)', 'Open'],
             rows: sortBy(qs, function (y) { return y.created; }, true).map(function (x) {
-                return [WLAB[x.week], x.no, x.created, money0(x.value), x.age_days, L('quote', x.id)];
+                return [WK(x), x.no, x.created, money0(x.value), x.age_days, L('quote', x.id)];
             })
         };
-        var fu = C.quote.filter(function (x) { return x.rep === who && x.week != null && x.sent && x.followups === 0; });
+        var fu = C.quote.filter(function (x) { return x.rep === who && x.sent && x.followups === 0; });
         q.quotes_nofollow = {
             title: 'Quotes you sent with no follow-up',
             why: 'It reached the customer and nothing went out after it.',
             cols: ['Week', 'Quote', 'Created', 'Value', 'Open'],
             rows: sortBy(fu, function (y) { return y.created; }, true).map(function (x) {
-                return [WLAB[x.week], x.no, x.created, money0(x.value), L('quote', x.id)];
+                return [WK(x), x.no, x.created, money0(x.value), L('quote', x.id)];
             })
         };
         return { mine: q, unowned: uo };
@@ -2088,26 +1854,28 @@ function (query, runtime, file, cache, url, log) {
     }
 
     // =====================================================================
-    //  the leakage gate — one person per page
+    //  the leakage gate \u2014 one person per page
     // =====================================================================
     /** Every per-rep page may name only that rep. Mask, never loosen. */
-    function leakGate(who, pay) {
-        var masked = 0;
+    /**
+     * The leakage gate. A rep page may name only that rep; a pod lead's page only the
+     * pod; the Director's page anyone. No page may carry an email address. Mask, never loosen.
+     */
+    function leakGate(who, pay, allowed) {
+        var masked = 0, allow = allowed || [who];
         var needles = [];
-        // Allowed names: the person, plus their pod if they lead it (check_leakage.py's rule).
-        var p = POD_OF[who], allowed = (p && PODS[p].lead === who) ? PODS[p].members : [who];
         EVERYONE.forEach(function (k) {
-            if (allowed.indexOf(k) >= 0) return;
+            if (allow.indexOf(k) >= 0) return;
             var full = FULL[k], parts = full.split(' ');
             [full, parts[0], parts[parts.length - 1]].forEach(function (n) { needles.push(n); });
         });
-        var re = new RegExp('\\b(' + needles.map(function (n) {
+        var re = needles.length ? new RegExp('\\b(' + needles.map(function (n) {
             return n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        }).join('|') + ')\\b', 'g');
+        }).join('|') + ')\\b', 'g') : null;
         function scrub(v) {
             if (typeof v === 'string') {
                 var s = v.replace(EMAIL_RE, function () { masked++; return '[address]'; });
-                if (s.indexOf('http') !== 0) s = s.replace(re, function () { masked++; return '[colleague]'; });
+                if (re && s.indexOf('http') !== 0) s = s.replace(re, function () { masked++; return '[colleague]'; });
                 return s;
             }
             if (Array.isArray(v)) return v.map(scrub);
@@ -2119,163 +1887,698 @@ function (query, runtime, file, cache, url, log) {
             return v;
         }
         ['queues', 'unowned'].forEach(function (k) { pay[k] = scrub(pay[k]); });
-        Object.keys(pay.members || {}).forEach(function (m) { pay.members[m].queues = scrub(pay.members[m].queues); });
+        Object.keys(pay.members || {}).forEach(function (m) {
+            if (pay.members[m].queues) pay.members[m].queues = scrub(pay.members[m].queues);
+        });
         var bad = pay.individual.some(function (r) { return r.owner !== who; })
-            || (pay.pod || []).some(function (r) { return r.owner !== who; })
-            || Object.keys(pay.members || {}).some(function (m) {
-                return allowed.indexOf(m) < 0 || pay.members[m].rows.some(function (r) { return r.owner !== m; });
-            });
+            || (pay.pod || []).some(function (r) { return r.owner !== who; });
         return { masked: masked, ownershipOk: !bad };
     }
 
-
-    /**
-     * The pod lead's pod rows (scorecard.py, level 'pod'), in scorecard order:
-     * #6 #10 #13 #13b #9 #12 #17 #17b #17c #18p #18q. Owner is the lead.
-     */
-    function podRows(lead, C, retention, closed) {
-        var p = POD_OF[lead];
-        if (!p || PODS[p].lead !== lead) return [];
-        var mem = PODS[p].members, rows = [];
-        function inPod(r) { return mem.indexOf(r) >= 0; }
-        function add(mid, name, target, unit, weekly, o) {
-            o = o || {};
-            rows.push({ mid: mid, name: name, target: target, unit: unit, owner: lead, level: 'pod',
-                weekly: weekly, invert: !!o.invert, detail: o.detail || '', note: o.note || '',
-                drill: o.drill || null, obs: o.obs !== undefined ? o.obs : null, mode: o.mode || null });
-        }
-        var ld = C.lead, qt = C.quote, nc = C.newcust;
-
-        add('#6', p + ' pod — % of quotes sent within 2 days', 60, '%', series(function (w) {
-            return pct(ld.filter(function (x) { return inPod(x.owner) && x.week === w; }).map(function (x) { return x.quote_mins; }), 960);
-        }), { obs: Opct(ld.filter(function (x) { return inPod(x.owner) && x.quote_mins != null; }), DAYF('created'),
-                function (x) { return x.quote_mins <= 960; }), mode: 'pct',
-            detail: 'Lead created to the quote reaching the customer. Counts the whole pod’s output under the pod lead.' });
-
-        add('#10', p + ' pod — quote follow-ups completed', 60, '%', series(function (w) {
-            var qs = qt.filter(function (x) { return inPod(x.rep) && x.week === w && x.sent; });
-            return qs.length ? pyRound(qs.filter(function (x) { return x.followups >= 1; }).length / qs.length * 100) : null;
-        }), { obs: Opct(qt.filter(function (x) { return inPod(x.rep) && x.sent; }), DAYF('created'),
-                function (x) { return x.followups >= 1; }), mode: 'pct',
-            detail: 'Of the quotes this pod sent, the share that got at least one further outbound contact on the same quote.',
-            drill: 'quotes_nofollow' });
-
-        add('#13', p + ' new customers', p === 'Evergreen' ? 2 : 1, 'count', series(function (w) {
-            return nc.filter(function (x) { return inPod(x.rep) && x.week === w; }).length;
-        }), { obs: Ocount(nc.filter(function (x) { return inPod(x.rep); }), DAYF('firstorder')), mode: 'count',
-            detail: 'A customer whose first ever order landed in the week.', drill: 'newcust' });
-
-        add('#13b', p + ' new high-impact customers', 1, 'count', series(function (w) {
-            return nc.filter(function (x) { return inPod(x.rep) && x.week === w && x.hvt; }).length;
-        }), { obs: Ocount(nc.filter(function (x) { return inPod(x.rep) && x.hvt; }), DAYF('firstorder')), mode: 'count',
-            detail: 'First order annualised against this pod’s threshold (' + (p === 'Evergreen' ? '$6,000' : '$11,000') + ').',
-            note: 'DERIVED. The high-impact field is unset on 790 of 791 customer records and estimated budget is empty, '
-                + 'so this cannot be read from NetSuite — it is inferred from first-order size. Marking the 141 back-fill '
-                + 'accounts would make it real.', drill: 'newcust_hvt' });
-
-        add('#9', p + ' win rate', 20, '%', series(function (w) {
-            var leadsIn = ld.filter(function (x) { return inPod(x.owner) && x.week === w && !x.web; }).length;
-            var conv = nc.filter(function (x) { return inPod(x.rep) && x.week === w && !x.web; }).length;
-            return leadsIn ? pyRound(conv / leadsIn * 100) : null;
-        }), { detail: 'Conversions this week ÷ leads received this week, as two independent counts — the conversions '
-                + 'need not come from this week’s leads. Rep-less web and phone records are excluded from both halves.' });
-
-        add('#12', p + ' pod Sales $', TARGETS[lead] == null ? null : TARGETS[lead], '$', series(function (w) {
-            var t = 0;
-            mem.forEach(function (m) { t += (C.revenue[m] || {})[w] || 0; });
-            return pyRound(t);
-        }), { obs: Osum(C.order.filter(function (x) { return inPod(x.rep); }), DAYF('trandate'), function (x) { return x.value; }),
-            mode: 'sum',
-            detail: 'Approved sales orders dated in the week by anyone in the pod. Pending approval, cancelled, voided and '
-                + 'blanket orders excluded — the same filter as saved search customsearch4450, reproduced to the cent.' });
-
-        podRetentionRows(lead, retention).forEach(function (r) { rows.push(r); });
-
-        var po = C.open.filter(function (x) { return inPod(x._who); });
-        var BACK = 'A live snapshot of the queue as it stands, not a weekly rate, so the four columns repeat one figure '
-            + 'rather than pretending to a trend.';
-        var nStale = po.filter(function (x) { return x._idle > STALE; }).length;
-        add('#18p', p + ' pod — open tickets untouched over ' + STALE + ' business days', 0, 'count', [nStale, nStale, nStale, nStale], {
-            detail: 'Every open ticket held by anyone in the pod that has not moved in more than ' + STALE + ' business days. '
-                + po.length + ' of the pod\'s tickets are open in total. Rolled up so the pod lead can see the queue they '
-                + 'are accountable for rather than only their own rows.',
-            drill: 'open_stale', invert: true, note: BACK });
-        var nWait = po.filter(function (x) { return x._ball === 'customer came back' || x._ball === 'no reply on the ticket'; }).length;
-        add('#18q', p + ' pod — open tickets where the customer is waiting', null, 'count', [nWait, nWait, nWait, nWait], {
-            detail: 'Pod tickets where the last thing on the record came from the customer, or where nothing has gone out at '
-                + 'all. A worklist, not a score — a reply filed on the quote or the order is invisible to it, which was '
-                + 'measured rather than assumed.',
-            drill: 'open_ball_ours', note: BACK });
-
-        rows.forEach(function (row) { closed.forEach(function (w) { row.weekly[w] = null; }); });
-        return rows;
-    }
-
-    /** #17 / #17b / #17c — the whole pod's book, on the retention system's rules. */
-    function podRetentionRows(lead, retention) {
-        var p = POD_OF[lead];
-        if (!p || PODS[p].lead !== lead) return [];
-        var rows = [];
-        function add(mid, name, target, unit, weekly, o) {
-            o = o || {};
-            rows.push({ mid: mid, name: name, target: target, unit: unit, owner: lead, level: 'pod',
-                weekly: weekly, invert: !!o.invert, detail: o.detail || '', note: o.note || '',
-                drill: null, obs: null, mode: null });
-        }
-        var D17 = '0.4 × accounts retained + 0.6 × revenue retained, across accounts with two or more orders and revenue '
-            + 'in either prior year. The retention system’s own formula, unchanged.';
-        var D17b = 'Accounts with a proactive rotation whose check-in is being run on time. Population is only accounts that '
-            + 'have a rotation — an account without one is not unmanaged, it is covered by the reorder measure instead.';
-        var D17c = 'Accounts past their expected reorder date by more than their grace period — the retention system’s '
-            + 'Overdue and Significantly Overdue, across the whole pod. Snoozed and transferred accounts are excluded.';
-        var dash = [null, null, null, null];
-        if (retention === 'pending' || !retention || !retention.pod) {
-            var why = retention === 'pending' ? 'Calculating from NetSuite — this fills in by itself in a moment.'
-                : 'Not available — the retention figures could not be computed for this pod, so this shows a dash rather than a guess.';
-            add('#17', p + ' pod retention score', 75, '%', dash.slice(), { detail: D17, note: why });
-            add('#17b', p + ' pod proactive check-ins in cadence', 80, '%', dash.slice(), { detail: D17b, note: why });
-            add('#17c', p + ' pod accounts overdue a reorder', 0, 'count', dash.slice(), { detail: D17c, note: why, invert: true });
-            return rows;
-        }
-        var v = retention.pod, live = 'Computed live from NetSuite on the retention system’s own rules — one position as of '
-            + 'today, not a weekly rate, so the four columns repeat it rather than pretending to a trend.';
-        function rep4(x) { return [x, x, x, x]; }
-        add('#17', p + ' pod retention score', 75, '%', rep4(v.ma ? v.composite : null), { detail: D17,
-            note: v.ma ? live + ' ' + v.ret + ' of ' + v.ma + ' scored accounts retained, ' + v.customers + ' customers in the pod.'
-                : 'No accounts yet — nothing in this pod has two orders and revenue in the last two years.' });
-        var cad = v.on_rotation ? pyRound(v.cin / v.on_rotation * 100) : null;
-        add('#17b', p + ' pod proactive check-ins in cadence', 80, '%', rep4(cad), { detail: D17b,
-            note: v.on_rotation ? live + ' ' + v.cin + ' of ' + v.on_rotation + ' accounts on rotation are in cadence.'
-                : 'No accounts on a check-in rotation yet, so there is nothing to measure.' });
-        add('#17c', p + ' pod accounts overdue a reorder', 0, 'count', rep4(v.overdue_n), { detail: D17c,
-            note: live + (v.sig_n ? ' ' + v.sig_n + ' of them significantly overdue.' : ''), invert: true });
-        return rows;
-    }
-
-    /** The whole payload for one person — what personal.py emits as `const D`. */
+    /** The whole payload for one person \u2014 what personal.py emits as `const D`. */
     function personPayload(who, C, R, retention, asOf) {
         var WLAB = C.weeks.map(weekLabel);
         var cw = closedWeeks(C.weeks);
         var Q = queuesFor(who, C, R, WLAB);
-        var pay = {
+        return {
             me: who, meFull: FULL[who], weeks: WLAB, closedWeeks: cw.idx, asOf: asOf,
             individual: rowsFor(who, C, retention, cw.idx),
             pod: [], podName: null, podMembers: [],
             queues: Q.mine, unowned: Q.unowned, members: {}, solo: true,
             closedWhy: cw.why, weekRanges: C.weeks, span: [C.weeks[0][0], C.weeks[C.weeks.length - 1][1]]
         };
-        // A pod lead also sees the pod's rows and a tab per member (personal.py include_pod).
-        var p = POD_OF[who];
-        if (p && PODS[p].lead === who) {
-            pay.pod = podRows(who, C, retention, cw.idx);
-            pay.podName = p;
-            pay.podMembers = PODS[p].members.filter(function (m) { return m !== who; });
-            pay.podMembers.forEach(function (m) {
-                pay.members[m] = { name: FULL[m], rows: rowsFor(m, C, retention, cw.idx), queues: queuesFor(m, C, R, WLAB).mine };
-            });
-            pay.solo = false;
+    }
+
+    // =====================================================================
+    //  team + pod rows (scorecard.py, levels 'team' and 'pod')
+    // =====================================================================
+    var ISSNAME = { 2: 'Quality', 4: 'Wrong item/quantity received', 5: 'Delayed order', 7: 'Other',
+        8: 'Product Issues', 9: 'Delivery Issues', 10: 'Returns & Exchanges',
+        11: 'Billing & Payment', 12: 'Tracking & Updates', 14: 'Others' };
+    var SUBNAME = { 2: 'Defective Item', 3: 'Wrong Item Sent', 4: 'Missing Item',
+        5: 'Product not as described', 7: 'Not Received',
+        8: 'Delivered to Wrong Address', 10: 'Late shipment', 11: 'Return Request',
+        12: 'Exchange Request', 14: 'Incorrect Charge', 15: 'Tracking Not Updating',
+        16: 'No Shipping Notification', 17: 'Carrier Delay', 18: 'Lost Package' };
+    var REPNAME = { 749: 'Fay', 74925: 'Fay', 8: 'Mendy', 49875: 'Mendy', 496615: 'Taylor',
+        938190: 'Taylor', 1006783: 'Gianna', 317501: 'Sruly', 21: 'Renee',
+        20: 'Riki', 653584: 'Moshe', 723235: 'Moshe', 666412: 'Moshe' };
+    // Tier 1 is the only tier that is order accuracy: did we send the right things,
+    // complete, to the right place. Everything else has a different owner.
+    function tier(x) {
+        var sb = x.sub, i = x.issue;
+        if (sb === 3 || sb === 4 || sb === 8 || (sb == null && i === 4)) return 'Order accuracy';
+        if (sb === 2 || sb === 5 || (sb == null && i === 2)) return 'Product quality';
+        if (sb === 10 || (sb == null && i === 5)) return 'Late shipment';
+        if (sb === 7 || sb === 15 || sb === 17 || sb === 18) return 'Carrier';
+        if (sb === 11 || sb === 12) return 'Customer-initiated';
+        if (sb === 14) return 'Billing';
+        if (sb === 16) return 'Systems';
+        return 'Untyped';
+    }
+    var MACHINE_DOM = { 'id.ups.com': 1, 'ups.com': 1, 'ringcentral.com': 1, 'compuvoip.com': 1, 'stamps.com': 1,
+        'postman.co.kr': 1, 'mwwondemand.com': 1, 'greensoft-usa.com': 1, 'compliancexl.com': 1, 'staples.com': 1 };
+    var FREEMAIL = { 'gmail.com': 1, 'aol.com': 1, 'yahoo.com': 1, 'orange.fr': 1, 'hotmail.com': 1,
+        'outlook.com': 1, 'icloud.com': 1 };
+    function catchallVerdict(dom, domCust) {
+        if (dom === 'royalbag.com') return [1, 'Forwarded in by a colleague'];
+        if (domCust[dom]) return [0, 'Fixable \u2014 add the sender as a contact'];
+        if (MACHINE_DOM[dom]) return [3, 'Vendor or system notification'];
+        if (FREEMAIL[dom]) return [2, 'Free-mail address \u2014 no domain to match on'];
+        return [2, 'Domain not on any customer record'];
+    }
+    var PCT_ROUND = function (n, d) { return d ? pyRound(n / d * 100) : null; };
+
+    function teamRows(C, retention, closed) {
+        var rows = [];
+        function add(mid, name, target, unit, owner, level, weekly, o) {
+            o = o || {};
+            rows.push({ mid: mid, name: name, target: target, unit: unit, owner: owner, level: level,
+                weekly: weekly, invert: !!o.invert, detail: o.detail || '', note: o.note || '',
+                drill: o.drill || null, obs: o.obs !== undefined ? o.obs : null, mode: o.mode || null });
         }
+        var em = C.email, tk = C.ticket, ld = C.lead, qt = C.quote, cl = C.call, nc = C.newcust, WEEKS = C.weeks;
+        function inMem(mem, r) { return mem.indexOf(r) >= 0; }
+        var podNames = Object.keys(PODS);
+
+        // #4 tickets resolved within 2 business days (team)
+        add('#4', '% of tickets resolved within 2 business days', 85, '%', 'Sara', 'team', series(function (w) {
+            return pct(tk.filter(function (x) { return x.in_denom && x.week === w; }).map(function (x) { return x.resolve_mins; }), 960);
+        }), { obs: Opct(tk.filter(function (x) { return x.in_denom && x.resolve_mins != null; }), DAYF('created'),
+            function (x) { return x.resolve_mins <= 960; }), mode: 'pct',
+            detail: 'Created to closed on the business-hours clock. The most trustworthy number in the '
+                + 'set \u2014 95% of tickets carry a close timestamp, so it has no coverage problem.' });
+
+        add('#5b', 'Lead contact coverage \u2014 all leads (within 2 business days)', 100, '%', 'Sara', 'team', series(function (w) {
+            return pct(ld.filter(function (x) { return x.week === w; }).map(function (x) { return x.resp_mins; }), 960);
+        }), { obs: Opct(ld.filter(function (x) { return x.resp_mins != null; }), DAYF('created'),
+            function (x) { return x.resp_mins <= 960; }), mode: 'pct',
+            detail: 'Every new lead, including the ones that arrive with no rep assigned. Contact means a '
+                + 'call or an outbound email \u2014 the customer actually heard from us. A quote or an '
+                + 'opportunity is work, not contact.',
+            note: 'Set at 2 business days to start, while the individual rows run at 1 business day. '
+                + 'The 1-day figure is on the row below so you can see the gap you are closing.',
+            drill: 'leads_untouched' });
+        add('#5c', 'Lead contact coverage \u2014 the 1-day goal', 100, '%', 'Sara', 'team', series(function (w) {
+            return pct(ld.filter(function (x) { return x.week === w; }).map(function (x) { return x.resp_mins; }), 480);
+        }), { obs: Opct(ld.filter(function (x) { return x.resp_mins != null; }), DAYF('created'),
+            function (x) { return x.resp_mins <= 480; }), mode: 'pct',
+            detail: 'The same population measured at 1 business day. Watch this one; score the 2-day row.',
+            drill: 'leads_untouched' });
+
+        podNames.forEach(function (p) {
+            var v = PODS[p];
+            add('#6', p + ' pod \u2014 % of quotes sent within 2 days', 60, '%', v.lead, 'pod', series(function (w) {
+                return pct(ld.filter(function (x) { return inMem(v.members, x.owner) && x.week === w; }).map(function (x) { return x.quote_mins; }), 960);
+            }), { obs: Opct(ld.filter(function (x) { return inMem(v.members, x.owner) && x.quote_mins != null; }), DAYF('created'),
+                function (x) { return x.quote_mins <= 960; }), mode: 'pct',
+                detail: 'Lead created to the quote reaching the customer. Counts the whole pod\u2019s output '
+                    + 'under the pod lead.' });
+        });
+        podNames.forEach(function (p) {
+            var v = PODS[p];
+            add('#10', p + ' pod \u2014 quote follow-ups completed', 60, '%', v.lead, 'pod', series(function (w) {
+                var qs = qt.filter(function (x) { return inMem(v.members, x.rep) && x.week === w && x.sent; });
+                return qs.length ? pyRound(qs.filter(function (x) { return x.followups >= 1; }).length / qs.length * 100) : null;
+            }), { obs: Opct(qt.filter(function (x) { return inMem(v.members, x.rep) && x.sent; }), DAYF('created'),
+                function (x) { return x.followups >= 1; }), mode: 'pct',
+                detail: 'Of the quotes this pod sent, the share that got at least one further outbound '
+                    + 'contact on the same quote.', drill: 'quotes_nofollow' });
+        });
+        podNames.forEach(function (p) {
+            var v = PODS[p];
+            add('#13', p + ' new customers', p === 'Evergreen' ? 2 : 1, 'count', v.lead, 'pod', series(function (w) {
+                return nc.filter(function (x) { return inMem(v.members, x.rep) && x.week === w; }).length;
+            }), { obs: Ocount(nc.filter(function (x) { return inMem(v.members, x.rep); }), DAYF('firstorder')), mode: 'count',
+                detail: 'A customer whose first ever order landed in the week.', drill: 'newcust' });
+            add('#13b', p + ' new high-impact customers', 1, 'count', v.lead, 'pod', series(function (w) {
+                return nc.filter(function (x) { return inMem(v.members, x.rep) && x.week === w && x.hvt; }).length;
+            }), { obs: Ocount(nc.filter(function (x) { return inMem(v.members, x.rep) && x.hvt; }), DAYF('firstorder')), mode: 'count',
+                detail: 'First order annualised against this pod\u2019s threshold ($' + money0(HVT[p]).replace('$', '') + ').',
+                note: 'DERIVED. The high-impact field is unset on almost every customer record and '
+                    + 'estimated budget is empty, so this cannot be read from NetSuite \u2014 it is inferred '
+                    + 'from first-order size. Marking the back-fill accounts would make it real.',
+                drill: 'newcust_hvt' });
+        });
+        podNames.forEach(function (p) {
+            var v = PODS[p];
+            add('#9', p + ' win rate', 20, '%', v.lead, 'pod', series(function (w) {
+                var li = ld.filter(function (x) { return inMem(v.members, x.owner) && x.week === w && !x.web; }).length;
+                var cv = nc.filter(function (x) { return inMem(v.members, x.rep) && x.week === w && !x.web; }).length;
+                return li ? pyRound(cv / li * 100) : null;
+            }), { detail: 'Conversions this week \u00f7 leads received this week, as two independent counts \u2014 '
+                + 'the conversions need not come from this week\u2019s leads. Rep-less web and '
+                + 'phone records are excluded from both halves.' });
+        });
+        add('#9t', 'Team win rate', 20, '%', 'Sara', 'team', series(function (w) {
+            var li = ld.filter(function (x) { return x.week === w && !x.web; }).length;
+            var cv = nc.filter(function (x) { return x.week === w && !x.web; }).length;
+            return li ? pyRound(cv / li * 100) : null;
+        }), { detail: 'Conversions \u00f7 leads received, both counted independently. Records created '
+            + 'with no sales rep are excluded from both halves: those are web and phone '
+            + 'orders that should have been entered as customers, not leads. They convert '
+            + 'at far higher rates than rep-owned leads, so leaving them in produced a blended '
+            + 'rate that described neither population.', drill: 'web_leads' });
+        podNames.forEach(function (p) {
+            var v = PODS[p];
+            add('#12', p + ' pod Sales $', TARGETS[v.lead] == null ? null : TARGETS[v.lead], '$', v.lead, 'pod', series(function (w) {
+                var t = 0; v.members.forEach(function (m) { t += ((C.revenue[m] || {})[w] || 0); });
+                return pyRound(t);
+            }), { obs: Osum(C.order.filter(function (x) { return inMem(v.members, x.rep); }), DAYF('trandate'),
+                function (x) { return x.value; }), mode: 'sum',
+                detail: 'Approved sales orders dated in the week by anyone in the pod. Pending '
+                    + 'approval, cancelled, voided and blanket orders excluded \u2014 the same filter '
+                    + 'as saved search customsearch4450, reproduced to the cent.' });
+        });
+
+        // #7 / #7b order accuracy
+        var t1 = C.tagged.filter(function (x) { return tier(x) === 'Order accuracy'; });
+        var inW = function (x, w) { var k = cut(x.created, 10); return WEEKS[w][0] <= k && k <= WEEKS[w][1]; };
+        var oN = 0, eN = 0;
+        WEEKS.forEach(function (wk, w) {
+            oN += C.ordersAll.filter(function (x) { return inW(x, w); }).length;
+            eN += t1.filter(function (x) { return inW(x, w); }).length;
+        });
+        add('#7', 'Order accuracy', 99.5, '%', 'Sara', 'team', series(function (w) {
+            var n = C.ordersAll.filter(function (x) { return inW(x, w); }).length;
+            var e = t1.filter(function (x) { return inW(x, w); }).length;
+            return n ? pyRound(100 - e / n * 100, 2) : null;
+        }), { detail: 'Orders that went out right, as a share of orders raised. An error is a Tier-1 fault '
+            + 'only \u2014 Wrong Item Sent, Missing Item, or Delivered to Wrong Address. Returns, '
+            + 'exchanges, carrier problems, late shipments and billing disputes are real work but '
+            + 'they are not order accuracy, and folding them in would make the number un-actionable.',
+            note: eN + ' error' + (eN === 1 ? '' : 's') + ' against ' + money0(oN).slice(1) + ' orders across these four weeks. '
+                + 'Three caveats worth knowing: the denominator is orders RAISED, not shipped; without a '
+                + 'ticket\u2192order link the errors cannot be de-duplicated, so one bad shipment spawning two '
+                + 'tickets would count twice; and this only counts errors a customer reported and Moshe '
+                + 'tagged, so it is a floor, not a census. Target shown at 99.5% \u2014 the spec says 100%, '
+                + 'which would mean never making a mistake.', drill: 'order_accuracy' });
+        add('#7b', 'Order mistakes \u2014 count', 1, 'count', 'Sara', 'team', series(function (w) {
+            return t1.filter(function (x) { return inW(x, w); }).length;
+        }), { detail: 'The same errors as a raw count: Wrong Item Sent, Missing Item, Delivered to '
+            + 'Wrong Address. Lower is better \u2014 zero is a clean week.', drill: 'order_accuracy', invert: true });
+
+        add('#15b', 'Negative sentiment call count', 1, 'count', 'Sara', 'team', series(function (w) {
+            return cl.filter(function (x) { return x.week === w && x.negative; }).length;
+        }), { obs: Ocount(cl.filter(function (x) { return x.negative; }), function (x) { return cut(C.callWhen[x.id] || '', 10); }),
+            mode: 'count', detail: 'Calls the AI scored as ending negative. Target is fewer than one a week, each '
+                + 'reviewed. Lower is better \u2014 zero is a clean week.', drill: 'calls_negative', invert: true });
+
+        // #17 pod retention
+        var RN = retNote(retention);
+        podNames.forEach(function (p) {
+            var v = PODS[p];
+            var rv = retention && retention.pods ? retention.pods[p] : null;
+            if (!rv) return;
+            add('#17', p + ' pod retention score', 75, '%', v.lead, 'pod', [rv.composite, rv.composite, rv.composite, rv.composite],
+                { detail: '0.4 \u00d7 accounts retained + 0.6 \u00d7 revenue retained, across accounts with two or '
+                    + 'more orders and revenue in either prior year. The retention system\u2019s own '
+                    + 'formula, unchanged.', note: RN });
+            var tot = rv.cin + rv.cout + rv.cno, cad = tot ? pyRound(rv.cin / tot * 100) : null;
+            add('#17b', p + ' pod proactive check-ins in cadence', 80, '%', v.lead, 'pod', [cad, cad, cad, cad],
+                { detail: 'Accounts with a proactive rotation whose check-in is being run on time. '
+                    + 'Population is only accounts that have a rotation \u2014 an account without one is '
+                    + 'not unmanaged, it is covered by the reorder measure instead.', note: RN });
+            add('#17c', p + ' pod accounts overdue a reorder', 0, 'count', v.lead, 'pod', [rv.overdue_n, rv.overdue_n, rv.overdue_n, rv.overdue_n],
+                { detail: 'Accounts past their expected reorder date with nobody on them. Lower is '
+                    + 'better. These are the reorder touches that have not happened.', note: RN, invert: true });
+        });
+
+        var BACKNOTE = 'A live snapshot of the queue as it stands, not a weekly rate, so the four '
+            + 'columns repeat one figure rather than pretending to a trend.';
+        var op = C.open;
+        podNames.forEach(function (p) {
+            var v = PODS[p];
+            var po = op.filter(function (x) { return inMem(v.members, x._who); });
+            var a = po.filter(function (x) { return x._idle > STALE; }).length;
+            add('#18p', p + ' pod \u2014 open tickets untouched over ' + STALE + ' business days', 0, 'count', v.lead, 'pod', [a, a, a, a],
+                { detail: 'Every open ticket held by anyone in the pod that has not moved in more than '
+                    + STALE + ' business days. ' + po.length + ' of the pod\'s tickets are open in total. '
+                    + 'Rolled up so the pod lead can see the queue they are accountable for rather '
+                    + 'than only their own rows.', drill: 'open_stale', invert: true, note: BACKNOTE });
+            var b = po.filter(function (x) { return x._ballT === 'customer came back' || x._ballT === 'never replied to on the ticket'; }).length;
+            add('#18q', p + ' pod \u2014 open tickets where the customer is waiting', null, 'count', v.lead, 'pod', [b, b, b, b],
+                { detail: 'Pod tickets where the last thing on the record came from the customer, or where '
+                    + 'nothing has gone out at all. A worklist, not a score \u2014 a reply filed on the '
+                    + 'quote or the order is invisible to it, which was measured rather than assumed.',
+                    drill: 'open_ball_ours', note: BACKNOTE });
+        });
+        var nStale = op.filter(function (x) { return x._idle > STALE; }).length;
+        add('#18t', 'Open tickets untouched over ' + STALE + ' business days', 0, 'count', 'Sara', 'team', [nStale, nStale, nStale, nStale],
+            { detail: 'The whole open queue: ' + op.length + ' tickets are open right now and ' + nStale + ' of '
+                + 'them have not moved in over ' + STALE + ' business days. Includes the ones with nobody '
+                + 'assigned.', drill: 'open_stale', invert: true, note: BACKNOTE });
+        var nU = op.filter(function (x) { return x._who == null && x.assigned == null; }).length;
+        add('#18u', 'Open tickets with nobody assigned', 0, 'count', 'Sara', 'team', [nU, nU, nU, nU],
+            { detail: 'An open ticket with no assignee cannot be chased and belongs to no one. This is a '
+                + 'routing gap, not a performance number.', drill: 'open_unassigned', invert: true, note: BACKNOTE });
+
+        function covered(x) {
+            return (x.mins != null && x.mins <= 480) || (x.other_mins != null && x.other_mins <= 480)
+                || (x.colleague_mins != null && x.colleague_mins <= 480);
+        }
+        add('#3', 'Response coverage \u2014 answered within 1 business day', 100, '%', 'Sara', 'team', series(function (w) {
+            var v = em.filter(function (x) { return x.week === w; });
+            return v.length ? pyRound(v.filter(covered).length / v.length * 100) : null;
+        }), { obs: Opct(em, DAYF('in_at'), covered), mode: 'pct',
+            detail: 'Every in-scope inbound customer email where SOMEBODY at RoyalBag replied inside one '
+                + 'business day. Counts three things the speed rows deliberately exclude: replies sent '
+                + 'under a changed subject, replies filed on a different record, and replies from a '
+                + 'colleague off the scorecard \u2014 procurement on a proof approval, bookkeeping on an '
+                + 'invoice. The question this row answers is whether the customer heard back, not who '
+                + 'gets the credit. The shortfall is a queue to work, not a number to chase.', drill: 'unanswered' });
+
+        rows.forEach(function (row) { closed.forEach(function (w) { row.weekly[w] = null; }); });
+        return rows;
+    }
+
+    // =====================================================================
+    //  the Director's lists (scorecard.py queues)
+    // =====================================================================
+    function teamQueues(C, R, WLAB) {
+        var L = R.link;
+        function wk(x) { return x.week != null ? WLAB[x.week] : ''; }
+        function recordOf(x) {
+            if (x['case']) return ['Ticket ' + (R.caseNo(x['case']) || String(x['case'])), L('case', x['case'])];
+            if (x.tran) {
+                var t = R.tranInfo(x.tran);
+                if (t && t.tranid) return [t.tranid, L(t.type ? 'type:' + t.type : (String(t.tranid).indexOf('SO') === 0 ? 'order' : 'quote'), x.tran)];
+                return ['Quote/order ' + x.tran, L('any', x.tran)];
+            }
+            return ['No ticket \u2014 on the customer record', L('cust', x.cust)];
+        }
+        function stn(s) { return STN[s] != null ? STN[s] : s; }
+        var em = C.email, ld = C.lead, qt = C.quote, nc = C.newcust, op = C.open, rich = C.rich;
+        var q = {};
+        q.unanswered = { title: 'Inbound customer email with no reply from anyone on the roster',
+            why: 'These are the emails behind the response-coverage gap. Roughly half sit on a '
+                + 'catch-all customer record, where a reply filed anywhere but the ticket itself '
+                + 'cannot be matched \u2014 those are listed separately below.',
+            cols: ['Week', 'Received', 'Subject', 'Customer', 'Record', 'Open record', 'Customer record'],
+            rows: sortBy(C.unanswered, function (y) { return y.in_at; }, true).map(function (x) {
+                var ro = recordOf(x);
+                return [wk(x), x.in_at, cut(safe(x.subject), 64), R.cname(x.cust), ro[0], ro[1], L('cust', x.cust)];
+            }) };
+        q.untraceable = { title: 'Tickets that cannot be traced \u2014 the customer is a catch-all record',
+            why: 'The ticket carries "Anonymous customer" (C999) or Royal Bag\u2019s own record instead '
+                + 'of a real account. If the rep answered from the order or the quote, nothing links '
+                + 'that reply back to this ticket. This is the single fix that would make response '
+                + 'coverage trustworthy.',
+            cols: ['Week', 'Ticket', 'Created', 'Subject', 'Assigned', 'Open'],
+            rows: sortBy(C.untraceable, function (y) { return y.created; }, true).map(function (x) {
+                return [wk(x), x.no, x.created, cut(safe(x.title), 70), x.assigned || '\u2014', L('case', x.id)];
+            }) };
+        q.real_miss = { title: 'Real misses \u2014 a named customer, in scope, and no reply on the ticket',
+            why: 'These carry a real customer record, so nothing is hiding. Open a handful: if the '
+                + 'reply went out from Outlook rather than NetSuite, that changes the conclusion and '
+                + 'is worth knowing.',
+            cols: ['Week', 'Ticket', 'Created', 'Subject', 'Customer', 'Assigned', 'Open'],
+            rows: sortBy(C.real_miss, function (y) { return y.created; }, true).map(function (x) {
+                return [wk(x), x.no, x.created, cut(safe(x.title), 70), R.cname(x.cust), x.assigned || 'unassigned', L('case', x.id)];
+            }) };
+        q.leads_untouched = { title: 'Leads that got no call and no email',
+            why: 'A new lead nobody contacted. Where the owner is blank the lead arrived without a '
+                + 'rep assigned \u2014 those are the ones most likely to sit.',
+            cols: ['Week', 'Created', 'Lead', 'Owner', 'Any work done?', 'Open'],
+            rows: sortBy(ld.filter(function (y) { return y.resp_mins == null; }), function (y) { return y.created; }, true).map(function (x) {
+                return [wk(x), x.created, R.cname(x.cust), x.owner || 'unassigned',
+                    x.work_mins != null ? x.work_type + ' raised by ' + x.work_by : 'nothing at all', L('cust', x.cust)];
+            }) };
+        q.quotes_unsent = { title: 'Quotes created but never emailed to the customer',
+            why: 'Work that was done and never reached the customer. A quote sitting unsent in '
+                + 'NetSuite is not a response.',
+            cols: ['Week', 'Quote', 'Created', 'Value', 'Rep', 'Age (days)', 'Open'],
+            rows: sortBy(qt.filter(function (y) { return !y.sent; }), function (y) { return y.created; }, true).map(function (x) {
+                return [wk(x), x.no, x.created, money0(x.value), x.rep || '\u2014', x.age_days, L('quote', x.id)];
+            }) };
+        q.quotes_nofollow = { title: 'Quotes sent with no follow-up',
+            why: 'The quote reached the customer and nothing went out after it.',
+            cols: ['Week', 'Quote', 'Created', 'Value', 'Rep', 'Open'],
+            rows: sortBy(qt.filter(function (y) { return y.sent && y.followups === 0; }), function (y) { return y.created; }, true).map(function (x) {
+                return [wk(x), x.no, x.created, money0(x.value), x.rep || '\u2014', L('quote', x.id)];
+            }) };
+        var tg = C.tagged, t1n = tg.filter(function (x) { return tier(x) === 'Order accuracy'; }).length;
+        var tgFrom = tg.length ? tg.reduce(function (a, x) { return x.created < a ? x.created : a; }, '9999').slice(0, 10) : '';
+        q.order_accuracy = { title: 'Every issue-tagged ticket \u2014 ' + (tg.length ? dayMonth(tgFrom) + ' to ' + dayMonth(C.weeks[3][1]) + ' and since' : 'none in the window'),
+            why: 'All ' + tg.length + ' tagged tickets, sorted so the order-accuracy ones come first. Only the '
+                + t1n + ' marked "Order accuracy" count against the measurable; the rest are shown '
+                + 'because they are the reason the raw tagged count is not the error count.',
+            cols: ['Tier', 'Created', 'Ticket', 'Subject', 'Issue', 'Sub-issue', 'Tagged by', 'Open'],
+            rows: sortBy(sortBy(tg, function (y) { return y.created; }), function (y) { return tier(y) !== 'Order accuracy' ? 1 : 0; }).map(function (x) {
+                return [tier(x), cut(x.created, 16), x.casenumber, cut(safe(x.title), 46),
+                    ISSNAME[x.issue] != null ? ISSNAME[x.issue] : String(x.issue), SUBNAME[x.sub] || '\u2014',
+                    REPNAME[x.assigned] || 'unassigned', L('case', x.id)];
+            }) };
+        q.calls_negative = { title: 'Calls that ended negative', why: 'Every one of these is meant to be reviewed.',
+            cols: ['Week', 'Logged', 'Rep', 'Subject', 'Issue', 'Open'],
+            rows: C.call.filter(function (x) { return x.negative; }).map(function (x) {
+                return [wk(x), C.callWhen[x.id] || '', x.rep || '\u2014', safe(x.title), x.issue || '\u2014', L('call', x.id)];
+            }) };
+        var byIdle = function (list) { return sortBy(list, function (y) { return -y._idle; }); };
+        q.open_stale = { title: 'Open tickets nobody has touched in over ' + STALE + ' business days',
+            why: 'The whole open queue, oldest-idle first. Idle means nothing has happened to the '
+                + 'record \u2014 no reply, no status change, no note \u2014 so this is unaffected by a reply '
+                + 'being filed on the quote or the order instead of the ticket. Some of these are '
+                + 'finished work that was never closed; those still need closing, because an open '
+                + 'ticket is a promise to the customer that the system thinks is outstanding.',
+            cols: ['Idle (bd)', 'Age (bd)', 'Opened', 'Assigned to', 'Status', 'Where the ball is', 'Customer', 'Subject', 'Open ticket'],
+            rows: byIdle(op).map(function (x) {
+                return [x._idle, x._age, cut(x.created, 10), x._label, stn(x.status), x._ballT, R.cname(x.company), cut(safe(x.title), 52), L('case', x.id)];
+            }) };
+        q.open_ball_ours = { title: 'Open tickets where the customer came back and nothing has gone out since',
+            why: 'The closest thing to \u201cquote sent, no follow-up\u201d, and the reason it is a list '
+                + 'rather than a score: it reads the last message ON THE TICKET, and this team '
+                + 'files plenty of replies on the quote, the order or the customer record instead. '
+                + 'Checked on the 22 that could be verified \u2014 14 had a human reply somewhere else. '
+                + 'So work this list, do not judge anyone by its length.',
+            cols: ['Idle (bd)', 'Age (bd)', 'Opened', 'Assigned to', 'Status', 'Customer', 'Subject', 'Open ticket'],
+            rows: byIdle(op.filter(function (y) { return y._ballT === 'customer came back' || y._ballT === 'never replied to on the ticket'; })).map(function (x) {
+                return [x._idle, x._age, cut(x.created, 10), x._label, stn(x.status), R.cname(x.company), cut(safe(x.title), 58), L('case', x.id)];
+            }) };
+        var domCust = C.domCust || {};
+        var cc = C.catchall.map(function (x) {
+            var v = catchallVerdict(x.dom, domCust), n = domCust[x.dom];
+            return [v[0], [v[1], x.created, x.dom, cut(safe(x.title), 58), n ? n + ' record' + (n > 1 ? 's' : '') : '\u2014', L('case', x.id)]];
+        });
+        cc = sortBy(sortBy(cc, function (y) { return y[1][1]; }), function (y) { return y[0]; }).map(function (y) { return y[1]; });
+        q.catchall = { title: 'Tickets that landed on a catch-all record instead of the customer',
+            why: 'NetSuite attaches an inbound email to a customer by matching the SENDER ADDRESS '
+                + 'to a contact record. Every one of these ' + C.catchall.length + ' failed that match, so the case fell '
+                + 'to the default customer, C999 Anonymous (28480) or Royal Bag Inc (50200). Sorted so the fixable '
+                + 'ones come first: where the sender\u2019s domain is already on a customer record, adding that '
+                + 'person as a contact routes them correctly from the next email onward.',
+            cols: ['Verdict', 'Created', 'Sender domain', 'Subject', 'Customer records on that domain', 'Open ticket'],
+            rows: cc };
+        q.colleague = { title: 'Answered by a colleague off the scorecard',
+            why: 'A RoyalBag colleague replied inside two business days \u2014 procurement handling a '
+                + 'proof approval, or bookkeeping on an invoice question. The customer heard back, '
+                + 'so these count towards coverage. They are kept out of the speed rows on purpose: '
+                + 'scoring a procurement rep\u2019s proof approval as a sales rep\u2019s response time would '
+                + 'be wrong in both directions.',
+            cols: ['Week', 'Received', 'Subject', 'Answered by', 'Business mins', 'Customer', 'Open'],
+            rows: sortBy(C.colleague, function (y) { return y.in_at; }, true).map(function (x) {
+                return [wk(x), x.in_at, cut(safe(x.subject), 62), x.by || '\u2014', x.colleague_mins, R.cname(x.cust), L('cust', x.cust)];
+            }) };
+        q.thread_gap = { title: 'Answered, but under a different subject line',
+            why: 'A roster rep replied to this customer inside two business days, but not in the '
+                + 'same conversation \u2014 they changed the subject, or opened a fresh quote in reply. '
+                + 'The customer heard back, so these count towards coverage. They are kept out of '
+                + 'the speed rows because pairing the wrong reply to the wrong email would make the '
+                + 'response time meaningless.',
+            cols: ['Week', 'Received', 'Subject', 'Customer', 'Replied by', 'Within (bmin)', 'Open'],
+            rows: sortBy(C.thread_gap, function (y) { return y.in_at; }, true).map(function (x) {
+                return [wk(x), x.in_at, cut(safe(x.subject), 64), R.cname(x.cust), x.rep_other || '\u2014',
+                    x.other_mins != null ? x.other_mins : null, L('cust', x.cust)];
+            }) };
+        var webConv = {};
+        nc.forEach(function (y) { if (y.web) webConv[y.cust] = 1; });
+        q.web_leads = { title: 'Records created with no sales rep \u2014 excluded from win rate',
+            why: 'Records created with no lead source and no rep. They are mostly web and phone orders '
+                + 'that entered as leads instead of as customers. Counting them distorts the team win '
+                + 'rate, so they are excluded from both halves. Fixing the entry path at source removes '
+                + 'the distortion permanently.',
+            cols: ['Week', 'Customer', 'Created', 'Converted', 'First order', 'Open record'],
+            rows: sortBy(ld.filter(function (y) { return y.web; }), function (y) { return y.created; }, true).map(function (x) {
+                var f = null;
+                for (var i = 0; i < nc.length; i++) if (nc[i].cust === x.cust) { f = nc[i]; break; }
+                return [wk(x), R.cname(x.cust), x.created, webConv[x.cust] ? 'yes' : 'no', f ? money0(f.first_order) : '\u2014', L('cust', x.cust)];
+            }) };
+        q.commitments = { title: 'Commitments the AI heard on a call',
+            why: 'A follow-up, a credit, a replacement or an operations review that a customer '
+                + 'was told would happen. Nothing in NetSuite records whether it did \u2014 there is no '
+                + 'completion flag on this field \u2014 so this is a queue to work through in the L10, '
+                + 'not a score. Making it scoreable needs a close-out step on the call record.',
+            cols: ['Week', 'Logged', 'Rep', 'Commitment', 'Subject', 'Open call'],
+            rows: sortBy(rich.filter(function (y) { return ACT[y.action]; }), function (y) { return y.created; }, true).map(function (x) {
+                return [x._week != null ? WLAB[x._week] : cut(x.created, 10), cut(x.created, 16), x._rep || 'unassigned', ACT[x.action], cut(safe(x.title), 52), L('call', x.id)];
+            }) };
+        q.ai_unscored = { title: 'Logged calls the AI never scored',
+            why: 'Every sentiment figure on this board is computed on scored calls only. These '
+                + 'calls are invisible to it \u2014 they are not neutral, they simply have no opinion '
+                + 'attached. Until coverage is even across reps, compare the sentiment rows with '
+                + 'that in mind rather than reading them as like for like.',
+            cols: ['Week', 'Logged', 'Rep', 'Subject', 'Open call'],
+            rows: sortBy(rich.filter(function (y) { return y.aiproc !== 'T'; }), function (y) { return y.created; }, true).map(function (x) {
+                return [x._week != null ? WLAB[x._week] : cut(x.created, 10), cut(x.created, 16), x._rep || 'unassigned', cut(safe(x.title), 60), L('call', x.id)];
+            }) };
+        var uo = {};
+        uo.open_noowner = { title: 'Open tickets nobody on the team owns',
+            why: 'Open, ageing, and belonging to no one on this board. Most have no assignee at '
+                + 'all; a few are assigned to someone off the sales roster, shown as \u201coff roster\u201d. '
+                + 'Either way nobody here is accountable, so they sit. This is a list to clear, '
+                + 'not a measure \u2014 there is deliberately no score attached to it.',
+            cols: ['Idle (bd)', 'Age (bd)', 'Opened', 'Assigned to', 'Status', 'Where the ball is', 'Customer', 'Subject', 'Open ticket'],
+            rows: byIdle(op.filter(function (y) { return y._who == null; })).map(function (x) {
+                return [x._idle, x._age, cut(x.created, 10), x._label, stn(x.status), x._ballT, R.cname(x.company), cut(safe(x.title), 58), L('case', x.id)];
+            }) };
+        return { queues: q, unowned: uo };
+    }
+
+    /** "The records behind this list begin <date>" on every list, from its own rows. */
+    var DATE_HEAD = /^\d{4}-\d{2}-\d{2}/;
+    function addFloors(qs) {
+        Object.keys(qs || {}).forEach(function (k) {
+            var q = qs[k], f = null;
+            if (!q || !q.rows) return;
+            q.rows.forEach(function (r) {
+                for (var i = 0; i < r.length; i++) {
+                    if (typeof r[i] === 'string' && DATE_HEAD.test(r[i])) {
+                        var d = r[i].slice(0, 10);
+                        if (f == null || d < f) f = d;
+                        break;
+                    }
+                }
+            });
+            if (f && q.floor == null) {
+                q.floor = f;
+                q.why = q.why + ' The records behind this list begin ' + f + ' \u2014 a date window reaching '
+                    + 'further back than that cannot show more, because nothing older was pulled.';
+            }
+        });
+        return qs;
+    }
+
+    function retNote_(retention) { return retNote(retention); }
+    function retNote(retention) {
+        var when = retention && retention.asOf ? dayMonth(retention.asOf) : 'today';
+        return 'Computed live on the retention system\u2019s formula as of ' + when + ' \u2014 one position, '
+            + 'not a weekly rate, so the four columns repeat it rather than pretending to a trend.';
+    }
+
+    function baseMeta(C, asOf) {
+        var cw = closedWeeks(C.weeks);
+        return { cw: cw, WLAB: C.weeks.map(weekLabel), meta: {
+            closedWeeks: cw.idx, closedWhy: cw.why, asOf: asOf, weekRanges: C.weeks,
+            span: [C.weeks[0][0], C.weeks[C.weeks.length - 1][1]] } };
+    }
+    function assign(a, b) { Object.keys(b).forEach(function (k) { a[k] = b[k]; }); return a; }
+
+    /** A pod lead's page: own rows, pod rows, and a tab per pod member with their lists. */
+    function podLeadPayload(who, C, R, retention, asOf) {
+        var b = baseMeta(C, asOf), pod = POD_OF[who];
+        var pay = personPayload(who, C, R, retention, asOf);
+        var tr = teamRows(C, retention, b.cw.idx);
+        pay.pod = tr.filter(function (r) { return r.owner === who && r.level === 'pod'; });
+        pay.podName = pod;
+        pay.podMembers = PODS[pod].members.filter(function (m) { return m !== who; });
+        pay.members = {};
+        pay.podMembers.forEach(function (m) {
+            pay.members[m] = { name: FULL[m], rows: rowsFor(m, C, retention, b.cw.idx),
+                queues: addFloors(queuesFor(m, C, R, b.WLAB).mine) };
+        });
+        pay.solo = false;
         return pay;
+    }
+
+    /** The Director's page \u2014 exactly the shape personal.py's build_sara() emits. */
+    function directorPayload(C, R, retention, asOf) {
+        var b = baseMeta(C, asOf);
+        var tr = teamRows(C, retention, b.cw.idx);
+        var TQ = teamQueues(C, R, b.WLAB);
+        var keys = ['unanswered', 'untraceable', 'real_miss', 'leads_untouched', 'quotes_unsent', 'quotes_nofollow',
+            'order_accuracy', 'calls_negative', 'open_stale', 'open_ball_ours', 'catchall', 'colleague', 'thread_gap',
+            'web_leads', 'commitments', 'ai_unscored'];
+        var queues = {};
+        keys.forEach(function (k) { if (TQ.queues[k]) queues[k] = TQ.queues[k]; });
+        var pay = assign({ me: 'Sara', meFull: FULL.Sara, weeks: b.WLAB,
+            individual: tr.filter(function (r) { return r.owner === 'Sara' && r.level === 'team'; }),
+            pod: [], podName: null, podMembers: [], members: {},
+            queues: addFloors(queues), unowned: addFloors(TQ.unowned), solo: false }, b.meta);
+        Object.keys(PODS).forEach(function (p) {
+            var v = PODS[p];
+            pay.members['pod_' + p] = { name: p + ' pod \u2014 ' + v.members.map(function (m) { return FULL[m].split(' ')[0]; }).join(', '),
+                rows: tr.filter(function (r) { return r.owner === v.lead && r.level === 'pod'; }), queues: null };
+        });
+        EVERYONE.forEach(function (m) {
+            pay.members['who_' + m] = { name: FULL[m] + (m === 'Riki' || m === 'Moshe' ? ' \u2014 measured, not pod-scored' : ' \u2014 ' + (POD_OF[m] || '') + ' pod'),
+                rows: rowsFor(m, C, retention, b.cw.idx), queues: null };
+        });
+        return pay;
+    }
+
+    /** Every id a page will need a name / number for: walk the payload builders with recording resolvers. */
+    function referencedIdsFor(kind, who, C, retention) {
+        var ids = { cust: {}, 'case': {}, tran: {} };
+        var R = { cname: function (i) { if (i != null) ids.cust[i] = 1; return ''; },
+            caseNo: function (i) { ids['case'][i] = 1; return ''; },
+            tranInfo: function (i) { ids.tran[i] = 1; return null; },
+            link: function () { return ''; } };
+        if (kind === 'director') directorPayload(C, R, retention, '');
+        else if (kind === 'podlead') podLeadPayload(who, C, R, retention, '');
+        else personPayload(who, C, R, retention, '');
+        return { cust: Object.keys(ids.cust).map(Number), 'case': Object.keys(ids['case']).map(Number),
+            tran: Object.keys(ids.tran).map(Number) };
+    }
+
+    // =====================================================================
+    //  retention \u2014 a live port of the retention-pod processor (process_pod.py)
+    //  Same statuses, same 0.4 x accounts + 0.6 x revenue composite, same cadence
+    //  rule, same snooze/note exclusions. Positions, never weekly rates.
+    // =====================================================================
+    // Global account exceptions from the retention skill. "snooze" hides the account
+    // (counted retained, never flagged); "note" keeps it visible. owner scopes a match.
+    var RET_EXCLUSIONS = [
+        { name: 'Mario Badescu', owner: 'Mendy Eagle', type: 'snooze', until: '2026-12-31' },
+        { name: 'SMM Holdings LLC', owner: 'Mendy Eagle', type: 'snooze', until: null },
+        { name: 'Oh Nuts', owner: 'Mendy Eagle', type: 'snooze', until: null },
+        { name: 'AMR Management', owner: 'Mendy Eagle', type: 'snooze', until: null },
+        { name: 'FAROUK Systems', owner: 'Mendy Eagle', type: 'snooze', until: '2026-08-31' },
+        { name: 'Spice Kingdom', owner: 'Mendy Eagle', type: 'snooze', until: '2026-09-30' },
+        { name: 'Richard Bauer & Co.', owner: 'Mendy Eagle', type: 'note', until: null },
+        { name: 'Robin Industries', owner: 'Renee Goldenberg', type: 'snooze', until: '2026-10-15' },
+        { name: 'Bag Factory', owner: 'Renee Goldenberg', type: 'snooze', until: null },
+        { name: 'Crown Staple', owner: 'Renee Goldenberg', type: 'snooze', until: null },
+        { name: 'Wilmington Fibre', owner: 'Renee Goldenberg', type: 'snooze', until: null },
+        { name: 'Ken Craft', owner: 'Renee Goldenberg', type: 'snooze', until: null },
+        { name: 'Tara & Sons', owner: 'Renee Goldenberg', type: 'snooze', until: null },
+        { name: 'Matachi', owner: 'Renee Goldenberg', type: 'snooze', until: null },
+        { name: 'Smith & Warren', owner: 'Renee Goldenberg', type: 'note', until: null },
+        { name: 'Precision Resource', owner: 'Renee Goldenberg', type: 'note', until: null },
+        { name: 'Lions Services', owner: 'Fay Singer', type: 'note', until: null },
+        { name: 'Tedder Industries', owner: 'Fay Singer', type: 'snooze', until: '2026-10-01' },
+        { name: 'The Smart Group', owner: 'Fay Singer', type: 'snooze', until: null },
+        { name: 'Schoolhouse Supplies', owner: 'Fay Singer', type: 'snooze', until: '2027-06-01' },
+        { name: 'Selkirk Sport', owner: 'Fay Singer', type: 'snooze', until: '2026-10-01' }
+    ];
+    var RET_REPS = ['Fay', 'Mendy', 'Taylor', 'Gianna', 'Sruly', 'Renee', 'Riki'];   // Moshe holds no book
+    var RET_IDS = { 749: 'Fay', 8: 'Mendy', 496615: 'Taylor', 1006783: 'Gianna', 317501: 'Sruly', 21: 'Renee', 20: 'Riki' };
+
+    function mean(a) { var s = 0; a.forEach(function (x) { s += x; }); return s / a.length; }
+    function stdev(a) {                      // sample standard deviation, like statistics.stdev
+        var m = mean(a), s = 0; a.forEach(function (x) { s += (x - m) * (x - m); }); return Math.sqrt(s / (a.length - 1));
+    }
+    function ymDiff(a, b) { return (+b.slice(0, 4) - +a.slice(0, 4)) * 12 + (+b.slice(5, 7) - +a.slice(5, 7)); }
+    function daysBetween(a, b) { return Math.floor((b - a) / DAY); }   // timedelta.days
+
+    /**
+     * agg: [{customer, ownerid, kind:'invoice'|'salesorder', ym, amt, cnt, maxd:'YYYY-MM-DD'}]
+     * activity: [{customer, salesrep, date:'YYYY-MM-DD'|null}]
+     * todayIso: the office date. Returns {asOf, reps:{'Full Name':view}, pods:{pod:view}}.
+     */
+    function retentionCompute(agg, activity, todayIso) {
+        var TODAY = P(todayIso), CY = +todayIso.slice(0, 4), PY = CY - 1, PY2 = CY - 2, PY3 = CY - 3;
+        var MONTHS_CY = Math.max(1, +todayIso.slice(5, 7) - 1);
+        var EX = RET_EXCLUSIONS.filter(function (e) { return e.type === 'note' || e.until == null || P(e.until) > TODAY; })
+            .map(function (e) { return { name: e.name.toLowerCase(), owner: (e.owner || '').toLowerCase(), type: e.type }; });
+        function exMatch(e, cname, owner) {
+            var cl = String(cname).trim().toLowerCase();
+            if (!(cl.indexOf(e.name) >= 0 || e.name.indexOf(cl) >= 0)) return false;
+            if (e.owner) { var co = String(owner || '').toLowerCase(); if (e.owner.indexOf(co) < 0 && co.indexOf(e.owner) < 0) return false; }
+            return true;
+        }
+        var tx = {}, ownRev = {}, ownCnt = {};
+        agg.forEach(function (r) {
+            var y = +String(r.maxd).slice(0, 4);
+            if (r.kind === 'invoice' && y > PY2) return;
+            if (r.kind !== 'invoice' && y < PY) return;
+            var cust = String(r.customer || '').trim();
+            if (r.kind === 'invoice') cust = cust.replace(/^C\d+\s+/, '');
+            if (!cust) return;
+            var owner = RET_IDS[r.ownerid] ? FULL[RET_IDS[r.ownerid]] : '\u2014';
+            var n = Math.max(1, num(r.cnt) || 1), amt = (num(r.amt) || 0) / n, d = P(String(r.maxd).slice(0, 10));
+            tx[cust] = tx[cust] || [];
+            for (var i = 0; i < n; i++) tx[cust].push({ d: d, ym: String(r.maxd).slice(0, 7), amt: amt });
+            ownRev[cust] = ownRev[cust] || {}; ownCnt[cust] = ownCnt[cust] || {};
+            ownRev[cust][owner] = (ownRev[cust][owner] || 0) + (num(r.amt) || 0);
+            ownCnt[cust][owner] = (ownCnt[cust][owner] || 0) + n;
+        });
+        var act = {};
+        activity.forEach(function (a) {
+            var c = String(a.customer || '').trim();
+            if (!c || !RET_IDS[a.salesrep]) return;
+            var d = a.date ? P(a.date) : null;
+            if (d != null && d > TODAY) d = null;
+            if (!(c in act)) act[c] = d;
+            else if (d != null && (act[c] == null || d > act[c])) act[c] = d;
+        });
+        var custs = [];
+        Object.keys(tx).forEach(function (name) {
+            var t = sortBy(tx[name], function (x) { return x.d; });
+            var byYear = {}, monthly = {};
+            t.forEach(function (x) { var y = new Date(x.d).getUTCFullYear(); byYear[y] = (byYear[y] || 0) + x.amt; monthly[x.ym] = (monthly[x.ym] || 0) + x.amt; });
+            var first = t[0].d, last = t[t.length - 1].d, n = t.length;
+            var months = Object.keys(monthly).sort();
+            var gaps = [];
+            for (var i = 0; i + 1 < months.length; i++) gaps.push(ymDiff(months[i], months[i + 1]));
+            var avgGap = gaps.length ? mean(gaps) : null;
+            var cvGap = (avgGap && gaps.length >= 2) ? stdev(gaps) / avgGap : 0;
+            var ma = months.map(function (k) { return monthly[k]; });
+            var cvAmt = 0;
+            if (ma.length >= 2) { var mm = mean(ma); cvAmt = mm > 0 ? stdev(ma) / mm : 0; }
+            var expNext = avgGap ? last + avgGap * 30.44 * DAY : null;
+            var r1 = pyRound(byYear[PY] || 0, 2), r2 = pyRound(byYear[PY2] || 0, 2), r3 = pyRound(byYear[PY3] || 0, 2);
+            var ytd = pyRound(byYear[CY] || 0, 2), ann = ytd > 0 ? pyRound(ytd / MONTHS_CY * 12, 2) : 0;
+            var firstYear = new Date(first).getUTCFullYear(), st;
+            if (firstYear >= CY && !(r1 > 0 || r2 > 0 || r3 > 0)) st = 'new';
+            else if (n === 1 && firstYear === PY) st = 'one_time_py';
+            else if (n === 1) st = 'one_time_old';
+            else if (ytd > 0) {
+                if (r1 > 0) { var ratio = ann / r1; st = ratio >= 1.15 ? 'growing' : ratio >= 0.70 ? 'on_track' : 'declining'; }
+                else st = 'on_track';
+            } else {
+                var since = daysBetween(last, TODAY) / 30.44;
+                if (since > 12) st = 'gone';
+                else if (expNext != null && expNext > TODAY) st = 'not_yet_due';
+                else if (expNext != null) {
+                    var over = daysBetween(expNext, TODAY) / 30.44, thr = avgGap ? avgGap * 1.5 : 4.5;
+                    st = over >= thr ? 'significantly_overdue' : 'overdue';
+                } else st = since > 6 ? 'significantly_overdue' : 'overdue';
+            }
+            if (months.length >= 3 && cvGap > 1.0 && cvAmt > 1.0 && st !== 'new' && st !== 'one_time_py' && st !== 'one_time_old') st = 'erratic';
+            var owner = '\u2014', best = null;
+            Object.keys(ownRev[name] || {}).forEach(function (o) {
+                var k = [ownRev[name][o], ownCnt[name][o] || 0];
+                if (!best || k[0] > best[0] || (k[0] === best[0] && k[1] > best[1])) { best = k; owner = o; }
+            });
+            var snooze = EX.some(function (e) { return e.type !== 'note' && exMatch(e, name, owner); });
+            if (snooze) st = 'snoozed';
+            var ad = act[name], cad;
+            if (ad == null) cad = 'no_activity';
+            else cad = daysBetween(ad, TODAY) / 30.44 <= (avgGap || 3.0) ? 'in_cadence' : 'out_of_cadence';
+            custs.push({ name: name, owner: owner, n: n, r1: r1, r2: r2, status: st, cadence: cad });
+        });
+        var RETAINED = { growing: 1, on_track: 1, not_yet_due: 1, 'new': 1, snoozed: 1 };
+        function view(sub) {
+            var ma = sub.filter(function (c) { return c.n >= 2 && (c.r2 > 0 || c.r1 > 0); });
+            var ret = ma.filter(function (c) { return RETAINED[c.status]; });
+            var ap = ma.length ? ret.length / ma.length * 100 : 0;
+            var t = 0, tr = 0; ma.forEach(function (c) { t += c.r1; }); ret.forEach(function (c) { tr += c.r1; });
+            var rp = t > 0 ? tr / t * 100 : 0;
+            function cnt(f) { return sub.filter(f).length; }
+            return { composite: pyRound(0.4 * ap + 0.6 * rp, 1), acct_pct: pyRound(ap, 1), rev_pct: pyRound(rp, 1),
+                ma: ma.length, ret: ret.length, accounts: sub.length,
+                overdue_n: cnt(function (c) { return c.status === 'overdue' || c.status === 'significantly_overdue'; }),
+                cin: cnt(function (c) { return c.cadence === 'in_cadence'; }),
+                cout: cnt(function (c) { return c.cadence === 'out_of_cadence'; }),
+                cno: cnt(function (c) { return c.cadence === 'no_activity'; }) };
+        }
+        var out = { asOf: todayIso, reps: {}, pods: {} };
+        RET_REPS.forEach(function (r) { out.reps[FULL[r]] = view(custs.filter(function (c) { return c.owner === FULL[r]; })); });
+        Object.keys(PODS).forEach(function (p) {
+            var fn = PODS[p].members.map(function (m) { return FULL[m]; });
+            out.pods[p] = view(custs.filter(function (c) { return fn.indexOf(c.owner) >= 0; }));
+        });
+        return out;
     }
 
     return {
@@ -2285,344 +2588,18 @@ function (query, runtime, file, cache, url, log) {
         // clock + window
         P: P, iso: iso, fmtMin: fmtMin, bmin: bmin, clockStart: clockStart, weeksEnding: weeksEnding,
         weekLabel: weekLabel, closedWeeks: closedWeeks, utcToEt: utcToEtDst, pyRound: pyRound, DAY: DAY,
-        zone: zone, fmtSec: fmtSec, MIN: MIN,
         // pipeline
         classify: classify, norm: norm, safe: safe,
         compute: compute, rowsFor: rowsFor, queuesFor: queuesFor, referencedIds: referencedIds,
-        personPayload: personPayload, leakGate: leakGate, retentionRows: retentionRows,
-        podRetentionRows: podRetentionRows, POD_OF: POD_OF
+        personPayload: personPayload, leakGate: leakGate, teamRows: teamRows, teamQueues: teamQueues,
+        podLeadPayload: podLeadPayload, directorPayload: directorPayload, referencedIdsFor: referencedIdsFor,
+        addFloors: addFloors, tier: tier, retentionCompute: retentionCompute, RET_IDS: RET_IDS, FREEMAIL: FREEMAIL, MACHINE_DOM: MACHINE_DOM, POD_OF: POD_OF, HVT: HVT
     };
 })(CAL);
 
-    // ===================================================================== 4. PAGE
-    at('init: retention');
-    RET = (function () {
-
-    var DAY = 86400000;
-    var INVOICE_MAX_YEAR = 2024, ORDER_MIN_YEAR = 2025;
-    var GRACE_FRACTION = 0.20, GRACE_MIN_MONTHS = 0.5, GONE_MONTHS = 12.0;
-    var SUSTAINED_GAPS = 2, SUSTAINED_RATIO = 1.30;
-    var NEW_CUSTOMER_MONTHS = 6;
-    var THIN_BOOK_MIN = 15;
-    var TIER_A_MIN_TTM = 8000.0, STRATEGIC_SHARE = 0.10;
-    var RHYTHM_WEEKLY_MAX = 2.0, RHYTHM_QUARTERLY_MAX = 6.0;
-    // (tier, rhythm) -> interval in months. The touchpoint sequence does not change
-    // which accounts are on a rotation or how long their window is, so only the
-    // interval is needed for the cadence measure.
-    var CADENCE_INTERVAL = {
-        'A|weekly_monthly': 3, 'A|quarterly': 4, 'A|episodic': 6, 'A|strategic': 3,
-        'B|weekly_monthly': 4, 'B|quarterly': 6
-    };
-    var RETAINED = { growing: 1, on_track: 1, not_yet_due: 1, 'new': 1, snoozed: 1, transferred: 1 };
-
-    // ---------------------------------------------------------------- helpers
-    function pyRound(x, nd) {               // Python round(): half-to-even on the exact binary value
-        nd = nd || 0;
-        var neg = x < 0, s, dot;
-        try { s = Math.abs(x).toFixed(30); } catch (e) { s = Math.abs(x).toFixed(20); }
-        dot = s.indexOf('.');
-        var keep = s.slice(0, dot) + s.slice(dot + 1, dot + 1 + nd), rest = s.slice(dot + 1 + nd), up;
-        if (rest[0] > '5') up = true; else if (rest[0] < '5') up = false;
-        else if (/[1-9]/.test(rest.slice(1))) up = true; else up = (+keep[keep.length - 1]) % 2 === 1;
-        var d = keep.split('').map(Number);
-        if (up) { var i = d.length - 1; while (i >= 0) { if (d[i] === 9) { d[i] = 0; i--; } else { d[i]++; break; } } if (i < 0) d.unshift(1); }
-        var str = d.join(''), v = nd ? +(str.slice(0, str.length - nd) + '.' + str.slice(str.length - nd)) : +str;
-        return neg ? -v : v;
-    }
-    function parseDate(s) {                  // '%m/%d/%Y', '%Y-%m-%d', '%m/%d/%y'
-        if (!s) return null;
-        s = String(s).trim();
-        var m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(s);
-        if (m) return Date.UTC(+m[3], +m[1] - 1, +m[2]);
-        m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(s);
-        if (m) return Date.UTC(+m[1], +m[2] - 1, +m[3]);
-        m = /^(\d{1,2})\/(\d{1,2})\/(\d{2})$/.exec(s);
-        if (m) { var y = +m[3]; return Date.UTC(y < 69 ? 2000 + y : 1900 + y, +m[1] - 1, +m[2]); }
-        return null;
-    }
-    function pad(n) { return (n < 10 ? '0' : '') + n; }
-    function ym(ms) { var d = new Date(ms); return d.getUTCFullYear() + '-' + pad(d.getUTCMonth() + 1); }
-    function ymd(ms) { var d = new Date(ms); return ym(ms) + '-' + pad(d.getUTCDate()); }
-    function yearOf(ms) { return new Date(ms).getUTCFullYear(); }
-    function monthsDiff(a, b) { return (+b.slice(0, 4) - +a.slice(0, 4)) * 12 + (+b.slice(5, 7) - +a.slice(5, 7)); }
-    function daysBetween(later, earlier) { return Math.floor((later - earlier) / DAY); }   // timedelta.days
-    function money(v) { var a = parseFloat(String(v == null ? 0 : v).replace(/,/g, '').replace(/\$/g, '')); return isNaN(a) ? 0 : a; }
-    function stripC(s) { return String(s || '').trim().replace(/^C\d+\s+/, ''); }
-
-    // statistics.* — exact enough for these thresholds
-    function mean(a) { var s = 0; a.forEach(function (x) { s += x; }); return s / a.length; }
-    function median(a) {
-        var b = a.slice().sort(function (x, y) { return x - y; }), n = b.length;
-        return n % 2 ? b[(n - 1) / 2] : (b[n / 2 - 1] + b[n / 2]) / 2;
-    }
-    function stdev(a) {                      // sample standard deviation
-        var m = mean(a), ss = 0;
-        a.forEach(function (x) { ss += (x - m) * (x - m); });
-        return Math.sqrt(ss / (a.length - 1));
-    }
-
-    // ------------------------------------------------------------ exceptions
-    function loadExclusions(list, TODAY) {
-        var out = [], rejected = [];
-        (list || []).forEach(function (ex) {
-            var nm = String(ex.name || '').trim().toLowerCase();
-            var until = parseDate(ex.until);
-            var type = String(ex.type || 'snooze').trim().toLowerCase() || 'snooze';
-            var owner = String(ex.owner || '').trim().toLowerCase();
-            var reason = String(ex.reason || '').trim();
-            // A snooze needs BOTH a reactivate date and a reason, or it is a note.
-            if (type === 'snooze' && (until == null || !reason)) {
-                rejected.push({ name: ex.name || '', missing: (until == null ? 'reactivate date' : '')
-                    + ((until == null && !reason) ? ' and ' : '') + (!reason ? 'reason' : '') });
-                type = 'note';
-            }
-            if (nm && (type === 'note' || type === 'transferred' || until == null || until > TODAY))
-                out.push({ name: nm, until: until, reason: String(ex.reason || ''), type: type, owner: owner });
-        });
-        return { list: out, rejected: rejected };
-    }
-    function exMatch(ex, cname, cowner) {
-        var cl = String(cname).trim().toLowerCase();
-        if (!(cl.indexOf(ex.name) >= 0 || ex.name.indexOf(cl) >= 0)) return false;
-        if (ex.owner) {
-            var co = String(cowner || '').trim().toLowerCase();
-            if (co.indexOf(ex.owner) < 0 && ex.owner.indexOf(co) < 0) return false;
-        }
-        return true;
-    }
-
-    // =====================================================================
-    /**
-     * @param raw    ns_raw_data.json shape: orders, invoices, activity, contacts,
-     *               rep_tasks, exclusions, pod_members
-     * @param today  'YYYY-MM-DD' (the retention system's TODAY, midnight)
-     */
-    function compute(raw, today) {
-        var TODAY = parseDate(today), AS_OF = TODAY;
-        var EX = loadExclusions(raw.exclusions, TODAY);
-        var REP_TASKS = {};
-        Object.keys(raw.rep_tasks || {}).forEach(function (k) {
-            var d = parseDate(raw.rep_tasks[k]);
-            if (d != null) REP_TASKS[String(k).trim().toLowerCase()] = d;
-        });
-        function repTask(c) { var v = REP_TASKS[String(c).trim().toLowerCase()]; return v === undefined ? null : v; }
-
-        // ---- owner: the rep carrying the most revenue on that name ----
-        var ownRev = new Map(), ownCnt = new Map();
-        [['invoices', null, INVOICE_MAX_YEAR], ['orders', ORDER_MIN_YEAR, null]].forEach(function (src) {
-            (raw[src[0]] || []).forEach(function (row) {
-                var d = parseDate(row.date);
-                if (d == null) return;
-                var y = yearOf(d);
-                if (src[2] != null && y > src[2]) return;
-                if (src[1] != null && y < src[1]) return;
-                var cust = stripC(row.customer);
-                if (!cust) return;
-                var ow = String(row.owner || '').trim() || '—';
-                if (!ownRev.has(cust)) { ownRev.set(cust, new Map()); ownCnt.set(cust, new Map()); }
-                ownRev.get(cust).set(ow, (ownRev.get(cust).get(ow) || 0) + money(row.amount));
-                ownCnt.get(cust).set(ow, (ownCnt.get(cust).get(ow) || 0) + 1);
-            });
-        });
-        function ownerOf(c) {
-            var m = ownRev.get(c);
-            if (!m || !m.size) return '—';
-            var best = null, br = 0, bc = 0;
-            m.forEach(function (rev, ow) {
-                var cnt = ownCnt.get(c).get(ow) || 0;
-                if (best === null || rev > br || (rev === br && cnt > bc)) { best = ow; br = rev; bc = cnt; }
-            });
-            return best;
-        }
-
-        // ---- transactions ----
-        var txns = new Map();
-        function addTx(c, d, a) { if (!txns.has(c)) txns.set(c, []); txns.get(c).push({ date: d, amount: a }); }
-        (raw.invoices || []).forEach(function (row) {
-            var d = parseDate(row.date);
-            if (d == null || yearOf(d) > INVOICE_MAX_YEAR || d > AS_OF) return;
-            var c = stripC(row.customer);
-            if (c) addTx(c, d, money(row.amount));
-        });
-        (raw.orders || []).forEach(function (row) {
-            var d = parseDate(row.date);
-            if (d == null || yearOf(d) < ORDER_MIN_YEAR || d > AS_OF) return;
-            var c = String(row.customer || '').trim();
-            if (c) addTx(c, d, money(row.amount));
-        });
-
-        // ---- last genuine contact: logged tasks, then email ----
-        var activity = new Map();
-        (raw.activity || []).forEach(function (row) {
-            var c = String(row.customer || '').trim();
-            if (!c) return;
-            var d = parseDate(row.last_activity_date || row.duedate);
-            if (d != null && d > AS_OF) d = null;
-            var ex = activity.get(c);
-            if (ex === undefined) activity.set(c, { date: d });
-            else if (d != null && (ex.date == null || d > ex.date)) activity.set(c, { date: d });
-        });
-        (raw.contacts || []).forEach(function (row) {
-            var c = String(row.customer || '').trim();
-            if (!c) return;
-            var d = parseDate(row.date);
-            if (d == null || d > AS_OF) return;
-            var ex = activity.get(c);
-            if (ex === undefined || ex.date == null || d > ex.date) activity.set(c, { date: d });
-        });
-
-        // ---- customer state ----
-        var monthsElapsed = Math.max(1, new Date(AS_OF).getUTCMonth());   // completed months this year
-        var Y0 = yearOf(AS_OF), Y1 = Y0 - 1, Y2 = Y0 - 2;
-        var customers = [];
-        txns.forEach(function (list, cname) {
-            list = list.slice().sort(function (a, b) { return a.date - b.date; });
-            var dates = list.map(function (t) { return t.date; }), amounts = list.map(function (t) { return t.amount; });
-            var byYear = {}, monthly = new Map();
-            list.forEach(function (t) {
-                var y = yearOf(t.date), k = ym(t.date);
-                byYear[y] = (byYear[y] || 0) + t.amount;
-                monthly.set(k, (monthly.get(k) || 0) + t.amount);
-            });
-            var first = dates[0], last = dates[dates.length - 1], n = dates.length;
-            var months = Array.from(new Set(dates.map(ym))).sort();
-            var gaps = [];
-            for (var i = 0; i < months.length - 1; i++) gaps.push(monthsDiff(months[i], months[i + 1]));
-            var avgGap = gaps.length ? mean(gaps) : null;
-            var stdGap = gaps.length >= 2 ? stdev(gaps) : 0;
-            var cvGap = (avgGap && avgGap > 0 && gaps.length >= 2) ? stdGap / avgGap : 0;
-            var ma = Array.from(monthly.values()), cvAmt = 0;
-            if (ma.length >= 2) { var mm = mean(ma); cvAmt = mm > 0 ? stdev(ma) / mm : 0; }
-
-            // Median, not mean: one off-cycle order can never shorten the rhythm.
-            var rhythm = gaps.length ? median(gaps) : null;
-            // A SUSTAINED change moves the rhythm. A single odd gap never does.
-            if (gaps.length && gaps.length >= SUSTAINED_GAPS + 1) {
-                var recent = gaps.slice(-SUSTAINED_GAPS), older = gaps.slice(0, -SUSTAINED_GAPS);
-                var rMed = median(recent), oMed = median(older);
-                if (oMed > 0) {
-                    var r = rMed / oMed;
-                    if (r <= 1 / SUSTAINED_RATIO && Math.max.apply(null, recent) < oMed) rhythm = rMed;
-                    else if (r >= SUSTAINED_RATIO && Math.min.apply(null, recent) > oMed) rhythm = rMed;
-                }
-            }
-            var expectedNext = rhythm ? last + rhythm * 30.44 * DAY : null;
-            var task = repTask(cname);
-            if (task != null) expectedNext = task;      // the rep's own reorder task always wins
-
-            var rY2 = pyRound(byYear[Y2] || 0, 2), rY1 = pyRound(byYear[Y1] || 0, 2), rY0 = pyRound(byYear[Y0] || 0, 2);
-            var rAnn = rY0 > 0 ? pyRound((rY0 / monthsElapsed) * 12, 2) : 0;
-            var has0 = rY0 > 0;
-
-            // STATUS — late first, then how they are spending.
-            var monthsSince = daysBetween(AS_OF, last) / 30.44, status;
-            if (n < 2) {
-                status = daysBetween(AS_OF, first) <= NEW_CUSTOMER_MONTHS * 30.44 ? 'new' : 'one_time';
-            } else {
-                var g = rhythm ? rhythm : 3.0;
-                var due = expectedNext != null ? expectedNext : last + g * 30.44 * DAY;
-                var late = daysBetween(AS_OF, due) / 30.44;
-                var grace = Math.max(GRACE_FRACTION * g, GRACE_MIN_MONTHS);
-                if (monthsSince > GONE_MONTHS) status = 'gone';
-                else if (late > grace) status = late >= g * 1.5 ? 'significantly_overdue' : 'overdue';
-                else if (has0 && rY1 > 0) {
-                    var ratio = rAnn / rY1;
-                    status = ratio >= 1.15 ? 'growing' : ratio >= 0.70 ? 'on_track' : 'declining';
-                } else if (has0) status = 'on_track';
-                else status = 'not_yet_due';
-            }
-            if (months.length >= 3 && cvGap > 1.0 && cvAmt > 1.0 && status !== 'new' && status !== 'one_time')
-                status = 'erratic';
-
-            var owner = ownerOf(cname);
-            var xfer = null, snooze = null;
-            EX.list.forEach(function (ex) {
-                if (!exMatch(ex, cname, owner)) return;
-                if (ex.type === 'transferred' && !xfer) xfer = ex;
-                if (ex.type !== 'note' && !snooze) snooze = ex;
-            });
-            if (xfer) status = 'transferred';
-            if (snooze && snooze.type !== 'note' && snooze.type !== 'transferred') status = 'snoozed';
-
-            var monthlyRaw = {};
-            monthly.forEach(function (v, k) { monthlyRaw[k] = pyRound(v, 2); });
-            var act = activity.get(cname);
-            customers.push({
-                name: cname, owner: owner, n_orders: n, status: status,
-                rev_y2: rY2, rev_y1: rY1, rev_y0: rY0, rev_ann: rAnn,
-                rhythm: rhythm ? pyRound(rhythm, 1) : null,
-                expected_next: expectedNext != null ? ymd(expectedNext) : null,
-                first_order: ymd(first), monthly: monthlyRaw,
-                last_activity: act && act.date != null ? ymd(act.date) : null
-            });
-        });
-
-        // ---- Section 7: who is on a rotation, and how long is their window ----
-        var bookTotal = 0;
-        customers.forEach(function (c) { bookTotal += Math.max(c.rev_y1, 0); });
-        if (!bookTotal) bookTotal = 1.0;
-        var ttmCut = ym(TODAY - 365 * DAY);
-        customers.forEach(function (c) {
-            var t = 0;
-            Object.keys(c.monthly).forEach(function (k) { if (k >= ttmCut) t += c.monthly[k]; });
-            c.ttm = pyRound(t, 2);
-            c.ctier = c.ttm >= TIER_A_MIN_TTM ? 'A' : 'B';
-            var share = Math.max(c.rev_y1, 0) / bookTotal, bucket;
-            if (share >= STRATEGIC_SHARE) bucket = 'strategic';
-            else if (c.status === 'erratic') bucket = 'episodic';
-            else if (!c.rhythm || c.n_orders < 2) bucket = 'episodic';
-            else if (c.rhythm <= RHYTHM_WEEKLY_MAX) bucket = 'weekly_monthly';
-            else if (c.rhythm <= RHYTHM_QUARTERLY_MAX) bucket = 'quarterly';
-            else bucket = 'episodic';
-            c.bucket = bucket;
-            var parked = c.status === 'snoozed' || c.status === 'transferred' || c.status === 'gone';
-            c.interval = parked ? null : (CADENCE_INTERVAL[c.ctier + '|' + bucket] || null);
-
-            // Check-in cadence. "No contact on record" always wins.
-            var since = c.last_activity ? daysBetween(TODAY, parseDate(c.last_activity)) / 30.44 : null;
-            c.on_rotation = c.interval != null;
-            if (since == null) c.cadence = 'no_activity';
-            else if (c.interval == null) c.cadence = 'not_scheduled';
-            else if (since > c.interval) c.cadence = 'out_of_cadence';
-            else c.cadence = 'in_cadence';
-        });
-
-        return { customers: customers, rejected: EX.rejected };
-    }
-
-    /** compute_view() for one rep's book, plus the rotation counts behind 143 / 182. */
-    function view(customers, ownerFull) {
-        // ownerFull null = the whole pod (the retention dashboard's '__ALL__' view)
-        var key = ownerFull == null ? null : String(ownerFull).trim().toLowerCase();
-        var sub = key == null ? customers.slice()
-            : customers.filter(function (c) { return String(c.owner || '').trim().toLowerCase() === key; });
-        var ma = sub.filter(function (c) { return c.n_orders >= 2 && (c.rev_y2 > 0 || c.rev_y1 > 0); });
-        var ret = ma.filter(function (c) { return RETAINED[c.status]; });
-        var ap = ma.length ? ret.length / ma.length * 100 : 0;
-        var t = 0, r = 0;
-        ma.forEach(function (c) { t += c.rev_y1; });
-        ret.forEach(function (c) { r += c.rev_y1; });
-        var rp = t > 0 ? r / t * 100 : 0;
-        function count(f) { return sub.filter(f).length; }
-        return {
-            composite: pyRound(0.4 * ap + 0.6 * rp, 1),
-            ma: ma.length, ret: ret.length, customers: sub.length,
-            overdue_n: count(function (c) { return c.status === 'overdue' || c.status === 'significantly_overdue'; }),
-            sig_n: count(function (c) { return c.status === 'significantly_overdue'; }),
-            cin: count(function (c) { return c.cadence === 'in_cadence'; }),
-            cout: count(function (c) { return c.cadence === 'out_of_cadence'; }),
-            cno: count(function (c) { return c.cadence === 'no_activity'; }),
-            on_rotation: count(function (c) { return c.on_rotation; }),
-            thin: ma.length > 0 && ma.length < THIN_BOOK_MIN
-        };
-    }
-
-    return { compute: compute, view: view, parseDate: parseDate, stripC: stripC, THIN_BOOK_MIN: THIN_BOOK_MIN };
-})();
-    at('init: page');
-    PAGE = (function () {
+    var PAGEMOD = (function () {
     var HEAD = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>Royal Bag &middot; __TITLE__ &middot; scorecard</title>\n<link rel=\"preconnect\" href=\"https://fonts.googleapis.com\">\n<link rel=\"preconnect\" href=\"https://fonts.gstatic.com\" crossorigin>\n<link href=\"https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500&family=Inter:wght@400;600&display=swap\" rel=\"stylesheet\">\n<style>\n:root{\n --display:\"Space Grotesk\",ui-sans-serif,system-ui,sans-serif;\n --body:\"Inter\",ui-sans-serif,system-ui,-apple-system,sans-serif;\n --paper:#EDF0F3; --card:#FFFFFF; --ink:#101418; --muted:#6E7A87; --faint:#98A3AE;\n --rule:#E1E7EC; --accent:#0F5F63; --accent-soft:#E4EEEE; --radius:14px;\n --good:#0ca30c; --warn:#fab219; --crit:#d03b3b;\n --goodbg:#E8F5E9; --warnbg:#FDF4E0; --critbg:#FBEAEA; --nilbg:#F2F5F7;\n}\n*{box-sizing:border-box}\nbody{margin:0;background:var(--paper);color:var(--ink);font:15px/1.55 var(--body);\n padding:32px 22px 70px;-webkit-text-size-adjust:100%}\n.wrap{max-width:1140px;margin:0 auto}\nh1{font-family:var(--display);font-size:26px;font-weight:500;letter-spacing:-.02em;margin:0 0 4px}\n.sub{font-size:13.5px;color:var(--muted);margin:0 0 4px}\n.stamp{font-family:var(--display);font-size:11.5px;letter-spacing:.07em;text-transform:uppercase;\n color:var(--faint);margin-bottom:18px}\nh2{font-family:var(--display);font-size:12.5px;font-weight:500;letter-spacing:.1em;\n text-transform:uppercase;color:var(--muted);margin:26px 0 10px}\nh3{font-family:var(--display);font-size:15px;font-weight:500;letter-spacing:-.01em;margin:0 0 6px}\n.lede{font-size:13.5px;color:var(--muted);margin:0 0 14px;max-width:76ch}\n.card{background:var(--card);border:1px solid var(--rule);border-radius:var(--radius);\n padding:19px 21px 17px;margin-bottom:15px}\n.controls{position:sticky;top:0;z-index:5;background:var(--paper);padding:10px 0 12px;\n display:flex;gap:10px;flex-wrap:wrap;align-items:center;border-bottom:1px solid var(--rule);\n margin-bottom:6px}\nselect,input[type=search]{font:inherit;font-size:13.5px;padding:7px 11px;border:1px solid var(--rule);\n border-radius:9px;background:var(--card);color:var(--ink)}\n.tabs{display:flex;gap:2px;flex-wrap:wrap;margin:18px 0 0;border-bottom:1px solid var(--rule)}\n.tabs button{font-family:var(--display);font-size:12px;font-weight:500;letter-spacing:.08em;\n text-transform:uppercase;padding:10px 15px;border:0;background:none;color:var(--muted);\n cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px}\n.tabs button:hover{color:var(--ink)}\n.tabs button[aria-selected=true]{color:var(--accent);border-bottom-color:var(--accent)}\n.hid{display:none}\n.pane{display:none;padding-top:18px}.pane.on{display:block}\n.digctl{display:flex;gap:9px;align-items:center;flex-wrap:wrap;margin:14px 0}\n.digctl select,.digctl input[type=search],.digctl input[type=date]{\n  padding:7px 10px;border:1px solid var(--rule);border-radius:9px;background:var(--card);\n  color:var(--ink);font:inherit;font-size:13px}\n.digctl select{min-width:300px;max-width:100%}\n.digctl input[type=search]{flex:1;min-width:190px}\n.digctl label{font-size:12px;color:var(--muted)}\n.pre button{padding:5px 10px;margin-right:4px;border:1px solid var(--rule);border-radius:8px;\n  background:var(--card);color:var(--muted);font:inherit;font-size:12px;cursor:pointer}\n.pre button[aria-pressed=true]{background:var(--accent);color:#fff;border-color:var(--accent)}\n.dcount{font-size:12px;color:var(--muted);margin-left:auto}\n#dwhy{color:var(--muted);font-size:13.5px;max-width:74ch;margin:.3em 0 1em}\ntable{border-collapse:collapse;width:100%;font-size:13px}\nth,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--rule);vertical-align:top}\nth{font-size:11px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--faint);\n position:sticky;top:0;background:var(--card)}\ntd.n,th.n{text-align:right;font-variant-numeric:tabular-nums}\ntbody tr:hover{background:var(--nilbg)}\n.big{font-family:var(--display);font-size:33px;font-weight:500;letter-spacing:-.03em;line-height:1.05}\n.lab{font-size:11px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--faint)}\n.foot{font-size:11.5px;color:var(--muted);margin-top:5px}\n.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(168px,1fr));gap:12px;margin:4px 0 6px}\n.tile{background:var(--card);border:1px solid var(--rule);border-radius:var(--radius);padding:16px 18px}\n.pill{display:inline-block;font-size:11px;font-weight:600;padding:2px 8px;border-radius:20px;margin-left:8px}\n.ok{background:var(--goodbg);color:var(--good)} .wa{background:var(--warnbg);color:#8a6100}\n.cr{background:var(--critbg);color:var(--crit)} .nu{background:var(--nilbg);color:var(--faint)}\n.cell{display:inline-block;min-width:56px;text-align:right;padding:3px 8px;border-radius:6px;\n font-variant-numeric:tabular-nums;font-weight:600}\n.note{background:var(--warnbg);border-left:3px solid var(--warn);padding:9px 12px;\n border-radius:0 8px 8px 0;font-size:12.5px;color:var(--muted);margin-top:7px;max-width:76ch}\n.gap{border:1px dashed var(--rule);border-radius:10px;padding:13px 15px;margin:12px 0;\n font-size:13px;color:var(--muted);background:var(--card)}\n.mid{font-size:12px;color:var(--faint)}\na{color:var(--accent)}\na.open{text-decoration:none;font-size:11.5px;padding:3px 9px;border:1px solid var(--rule);\n border-radius:7px;white-space:nowrap;display:inline-block;color:var(--accent)}\na.open:hover{background:var(--accent-soft)}\n.tall{max-height:62vh;overflow:auto;border:1px solid var(--rule);border-radius:var(--radius);\n background:var(--card)}\n.scroll{overflow-x:auto}\n.enter{background:var(--accent-soft);border:1px solid var(--accent);border-radius:var(--radius);\n padding:17px 19px;margin-bottom:16px}\n.enter h3{color:var(--accent)}\n.enter table{font-size:13.5px}\n.enter th{background:transparent}\n.empty{padding:26px;text-align:center;color:var(--faint);font-size:13.5px}\n.credit{margin-top:36px;padding-top:15px;border-top:1px solid var(--rule);\n font-size:12px;color:var(--faint)}\n@media(max-width:700px){body{padding:20px 14px 50px}h1{font-size:21px}.big{font-size:27px}}\n</style></head><body><div class=\"wrap\">\n";
-    var JS = "\n<script>\nconst D = __PAYLOAD__;\nconst $ = s => document.querySelector(s);\nconst el = (t,c,x)=>{const n=document.createElement(t);if(c)n.className=c;\n  if(x!==undefined)n.textContent=x;return n;};\n/* The week column to highlight on the All view. Follows the same rule as the\n   default window: the last week that actually had working hours. */\nlet WEEK = D.weeks.length-1;\n\nfunction cls(v,t,u,inv){\n  if(v==null||t==null) return 'nu';\n  if(inv) return v<t?'ok':(v===t?'wa':'cr');\n  if(u==='count') return v>=t?'ok':(v>0?'wa':'cr');\n  if(u==='$') return v>=t?'ok':(v>=t*0.7?'wa':'cr');\n  return v>=t?'ok':(v>=t-15?'wa':'cr');\n}\nfunction fmt(v,u){\n  if(v==null) return '—';\n  if(u==='$') return '$'+Math.round(v).toLocaleString();\n  if(u==='count') return String(v);\n  return v+'%';\n}\n\n/* The numbers to type into Success.co. These follow the date window like everything\n   else, so what you read here is what the rest of the page is showing. */\nfunction enterBox(mount, rows, heading){\n  const box = el('div','enter');\n  const lbl = RANGE ? (RANGE[0]+' to '+RANGE[1]) : D.weeks[WEEK];\n  box.appendChild(el('h3', null, heading));\n  box.appendChild(el('p','lede','These are the figures for '+lbl+\n    '. Type them straight into Success.co.'));\n  const t=el('table'), th=el('thead'), tr=el('tr');\n  ['Measurable','Target','Your number'].forEach((h,i)=>tr.appendChild(el('th',i==2?'n':null,h)));\n  th.appendChild(tr); t.appendChild(th);\n  const tb=el('tbody');\n  rows.forEach(r=>{\n    const row=el('tr');\n    row.appendChild(el('td',null,r.name));\n    row.appendChild(el('td',null,r.target==null?'—':fmt(r.target,r.unit)));\n    const td=el('td','n');\n    const v = RANGE\n      ? (r.obs==null ? null : foldObs(r.obs, r.mode, RANGE[0], RANGE[1]))\n      : r.weekly[WEEK];\n    const sp = el('span','cell '+cls(v,r.target,r.unit,r.invert), fmt(v,r.unit));\n    if(RANGE && r.obs==null)\n      sp.title='A current position, not a weekly rate — it does not rescope to a window.';\n    td.appendChild(sp);\n    row.appendChild(td); tb.appendChild(row);\n  });\n  t.appendChild(tb); box.appendChild(t);\n  mount.appendChild(box);\n}\n\nfunction rowTable(mount, rows){\n  if(!rows.length){ mount.appendChild(el('div','empty','No measurables on this view.')); return; }\n  const t=el('table'), th=el('thead'), tr=el('tr');\n  const heads = RANGE ? ['Measurable','Target', RANGE[0]+' → '+RANGE[1]]\n                      : ['Measurable','Target',...D.weeks];\n  heads.forEach((h,i)=>tr.appendChild(el('th',i>=2?'n':null,h)));\n  th.appendChild(tr); t.appendChild(th);\n  const tb=el('tbody');\n  rows.forEach(r=>{\n    const row=el('tr');\n    const c=el('td');\n    c.appendChild(el('strong',null,r.name));\n    c.appendChild(document.createElement('br'));\n    c.appendChild(el('span','mid', r.mid+' · '+r.detail));\n    if(r.note) c.appendChild(el('div','note', r.note));\n    row.appendChild(c);\n    row.appendChild(el('td','n', r.target==null?'—':fmt(r.target,r.unit)));\n    if(RANGE){\n      const td=el('td','n');\n      if(r.obs==null){\n        // A position, not a rate -- retention score, the open backlog. There is no\n        // honest way to recompute it for an arbitrary window, so it says so.\n        const sp=el('span','cell','—');\n        sp.title='This is a current position, not a weekly rate — it does not rescope.';\n        td.appendChild(sp);\n      } else {\n        const v=foldObs(r.obs, r.mode, RANGE[0], RANGE[1]);\n        td.appendChild(el('span','cell '+cls(v,r.target,r.unit,r.invert), fmt(v,r.unit)));\n      }\n      row.appendChild(td);\n    } else {\n      r.weekly.forEach((v,i)=>{\n        const td=el('td','n');\n        const sp=el('span','cell '+cls(v,r.target,r.unit,r.invert), fmt(v,r.unit));\n        if(i===WEEK) sp.style.outline='2px solid var(--accent)';\n        if((D.closedWeeks||[]).indexOf(i)>=0){\n          sp.textContent='—'; sp.className='cell';\n          sp.title='Office closed all week'+(((D.closedWhy||{})[i])?' — '+D.closedWhy[i]:'')+'. No working hours, so nothing to measure.';\n        }\n        td.appendChild(sp); row.appendChild(td);\n      });\n    }\n    tb.appendChild(row);\n  });\n  t.appendChild(tb);\n  const s=el('div','scroll'); s.appendChild(t); mount.appendChild(s);\n}\n\nfunction queueBlock(mount, q, key){\n  const all = q.rows;\n  const card = el('div','card');\n  card.appendChild(el('h3', null, q.title));\n  card.appendChild(el('p','lede', q.why));\n  const bar = el('div'); bar.style.cssText='display:flex;gap:9px;align-items:center;margin-bottom:10px';\n  const cnt = el('span','mid'); bar.appendChild(cnt);\n  card.appendChild(bar);\n  const host = el('div','tall'); card.appendChild(host);\n  function draw(){\n    // The one global window decides this list too -- no second picker to disagree with it.\n    const rows = all.filter(inRange);\n    cnt.textContent = rows.length+' of '+all.length+' row'+(all.length===1?'':'s')\n                    + (RANGE ? ' in this window' : '');\n    host.innerHTML='';\n    if(!rows.length){ host.appendChild(el('div','empty',\n      RANGE ? 'Nothing in this date window.' : 'Nothing here — clean sheet.')); return; }\n    const t=el('table'), th=el('thead'), tr=el('tr');\n    q.cols.forEach(c=>tr.appendChild(el('th',null,c)));\n    th.appendChild(tr); t.appendChild(th);\n    const tb=el('tbody');\n    rows.slice(0,400).forEach(r=>{\n      const row=el('tr');\n      r.forEach(cell=>{\n        const td=el('td');\n        if(typeof cell==='string' && cell.startsWith('http')){\n          const a=el('a','open','NetSuite →'); a.href=cell; a.target='_blank'; a.rel='noopener';\n          td.appendChild(a);\n        } else td.textContent = cell==null?'':cell;\n        row.appendChild(td);\n      });\n      tb.appendChild(row);\n    });\n    t.appendChild(tb); host.appendChild(t);\n  }\n  draw();\n  mount.appendChild(card);\n  return ()=>draw();\n}\n\n/* ---- period filter ------------------------------------------------------\n   Every row ships its own observations as [date, numerator, denominator], with\n   the business-hours arithmetic already applied upstream. So rescoping a number\n   is a date comparison and a sum -- the clock, the holiday calendar and the\n   closure rules are never re-implemented here and cannot drift from the build.\n   This fold was cross-checked against all 198 precomputed weekly figures. */\nvar RANGE = null;          // [start, end] inclusive, or null for \"All\"\n\n/* One date rule for the whole page. Every list is filtered by scanning its row for\n   a YYYY-MM-DD and comparing; every scorecard row is folded over the same window.\n   Sara, 9 Oct: one filter on every tab, not three that disagree. */\nvar DATE_RE = /(\\d{4}-\\d{2}-\\d{2})/;\nfunction rowDate(r){\n  for(var i=0;i<r.length;i++){\n    var c=r[i];\n    if(typeof c==='string'){\n      var m=c.match(DATE_RE);\n      if(m && c.indexOf('netsuite.com')<0) return m[1];   // links carry digits too\n    }\n  }\n  return null;\n}\nfunction inRange(r){\n  if(!RANGE) return true;\n  var d=rowDate(r);\n  if(!d) return false;                 // undated row cannot be placed in a window\n  return d>=RANGE[0] && d<=RANGE[1];\n}\n\nfunction rnd(x){const f=Math.floor(x);return (x-f===0.5)?(f%2===0?f:f+1):Math.round(x);}\nfunction foldObs(o, mode, a, b){\n  let n=0, den=0;\n  for(let i=0;i<o.length;i++){\n    const d=o[i][0];\n    if(!d) continue;\n    if(a && d<a) continue;\n    if(b && d>b) continue;\n    n += o[i][1]; den += o[i][2];\n  }\n  if(mode==='pct') return den ? rnd(n/den*100) : null;\n  return mode==='sum' ? rnd(n) : n;\n}\n\n/* ---- the one date filter ------------------------------------------------\n   Sara, 9 Oct: the same presets on every tab, defaulting to last week.\n   \"Last week\" means the most recent COMPLETED week that had working hours. The\n   plain last calendar week can be a full closure -- 28 Sep-4 Oct 2026 was Succos --\n   and defaulting to it opens the file on a board of dashes that reads as broken.\n   Skipping it is one line; the label always names the window it landed on, and\n   says so when a closed week was stepped over. Set SKIP_CLOSED=false for strict\n   last-calendar-week. */\nvar SKIP_CLOSED = true;\n\nfunction lastScoredWeek(){   /* also sets which column the All view outlines */\n  const wr = D.weekRanges || [], cw = D.closedWeeks || [];\n  for(let i=wr.length-1; i>=0; i--){\n    if(SKIP_CLOSED && cw.indexOf(i)>=0) continue;\n    return i;\n  }\n  return -1;\n}\n\nfunction iso(d){ return d.toISOString().slice(0,10); }\n\nfunction applyRange(kind){\n  const f=$('#pf'), t=$('#pt'), custom = kind==='c';\n  f.classList.toggle('hid', !custom); t.classList.toggle('hid', !custom);\n  let lab='';\n  if(kind==='all'){\n    RANGE=null;\n    lab='All four weeks · '+D.span[0]+' to '+D.span[1]+' · trend by week';\n  } else if(kind==='lw'){\n    const i=lastScoredWeek();\n    if(i<0){ RANGE=null; lab='No week with working hours in range.'; }\n    else {\n      RANGE=D.weekRanges[i].slice();\n      lab='Last week · '+RANGE[0]+' to '+RANGE[1];\n      const skipped=(D.weekRanges.length-1)-i;\n      if(skipped>0) lab+=' — the '+(skipped===1?'week':skipped+' weeks')+\n        ' after it had no working hours (office closed), so nothing to show there';\n    }\n  } else if(custom){\n    RANGE = f.value ? [f.value, t.value || D.asOf] : null;\n    lab = RANGE ? ('Showing '+RANGE[0]+' to '+RANGE[1]) : 'Pick a start date';\n  } else {\n    const n=+kind, st=new Date(D.asOf); st.setDate(st.getDate()-n);\n    RANGE=[iso(st), D.asOf];\n    lab='Last '+n+' days · '+RANGE[0]+' to '+RANGE[1];\n  }\n  $('#perlab').textContent=lab;\n  renderAll();\n}\n\nfunction rangeSetup(){\n  document.querySelectorAll('#rpre button').forEach(function(b){\n    b.onclick=function(){\n      document.querySelectorAll('#rpre button').forEach(function(x){\n        x.setAttribute('aria-pressed', x===b)});\n      applyRange(b.dataset.r);\n    };\n  });\n  [$('#pf'),$('#pt')].forEach(function(e){ e.onchange=function(){ applyRange('c'); }; });\n  const li = lastScoredWeek();\n  if(li >= 0) WEEK = li;                  // highlight the same week the default lands on\n  applyRange('lw');                       // the default, every time the file opens\n}\n\nconst redraws = [];\nfunction buildPane(id, rows, queues, heading, lede){\n  const m = $(id); m.innerHTML='';\n  if(lede) m.appendChild(el('p','lede', lede));\n  if(rows && rows.length) enterBox(m, rows, heading);\n  if(rows && rows.length){ m.appendChild(el('h2',null,'Four-week trend')); rowTable(m, rows); }\n  if(queues){\n    m.appendChild(el('h2',null,'What to look at'));\n    Object.keys(queues).forEach(k=>{ redraws.push(queueBlock(m, queues[k], k)); });\n  }\n}\n\n/* ---- Dig into the data -------------------------------------------------\n   Same shape as the team dashboard: one picker, a search box, a date window\n   with presets, and the records underneath. Sectioned into what is yours and\n   what belongs to nobody, because the second group is the one that rots. */\nvar DIG = null;\nfunction digSetup(){\n  const mine = D.queues || {}, un = D.unowned || {};\n  if(!Object.keys(mine).length && !Object.keys(un).length) return;\n  DIG = Object.assign({}, mine, un);\n  const sel = $('#dsel');\n  function group(label, obj){\n    const keys = Object.keys(obj);\n    if(!keys.length) return;\n    const g = el('optgroup'); g.label = label;\n    keys.forEach(function(k){\n      const o = el('option'); o.value = k;\n      o.dataset.base = obj[k].title;      // count is filled in by digCounts()\n      g.appendChild(o);\n    });\n    sel.appendChild(g);\n  }\n  group('Yours to work', mine);\n  group('Nobody owns these', un);\n  sel.onchange = digDraw;\n  $('#dfind').oninput = digDraw;\n  digDraw();\n}\n\n/* The count beside each list is what the CURRENT window holds, not the all-time total.\n   It read as a fixed number before and contradicted the table underneath it. */\nfunction digCounts(){\n  const sel = $('#dsel');\n  if(!sel) return;\n  Array.prototype.forEach.call(sel.options, function(o){\n    const q = DIG[o.value];\n    if(!q || !o.dataset.base) return;\n    o.textContent = o.dataset.base + ' (' + q.rows.filter(inRange).length + ')';\n  });\n}\n\nfunction digDraw(){\n  const k = $('#dsel').value, q = DIG[k];\n  if(!q) return;\n  $('#dtitle').textContent = q.title;\n  $('#dwhy').textContent = q.why;\n  const term = $('#dfind').value.toLowerCase();\n  const rows = q.rows.filter(function(r){\n    if(term && !r.join(' ').toLowerCase().includes(term)) return false;\n    return inRange(r);\n  });\n  $('#dcount').textContent = rows.length + ' of ' + q.rows.length + ' records';\n  digCounts();\n  const host = $('#dtable'); host.innerHTML='';\n  const t = el('table'), th = el('thead'), tr = el('tr');\n  q.cols.forEach(function(c){ tr.appendChild(el('th',null,c)); });\n  th.appendChild(tr); t.appendChild(th);\n  const tb = el('tbody');\n  if(!rows.length){\n    const r0 = el('tr'), td = el('td',null,\n      RANGE ? 'Nothing in this date window.' : 'Nothing here — this queue is clear.');\n    td.colSpan = q.cols.length; r0.appendChild(td); tb.appendChild(r0);\n  }\n  rows.slice(0,800).forEach(function(r){\n    const row = el('tr');\n    r.forEach(function(cell,i){\n      const td = el('td');\n      if(typeof cell==='string' && cell.indexOf('http')===0){\n        const a2 = el('a',null,'open'); a2.href=cell; a2.target='_blank';\n        a2.rel='noopener'; td.appendChild(a2);\n      } else td.textContent = cell==null ? '' : cell;\n      row.appendChild(td);\n    });\n    tb.appendChild(row);\n  });\n  t.appendChild(tb); host.appendChild(t);\n}\n\nfunction renderAll(){\n  redraws.length=0;\n  buildPane('#p-me', D.individual, null,\n    'Enter these in Success.co',\n    'Your own measurables. Nobody else’s numbers appear in this file.');\n  if(D.pod && D.pod.length){\n    buildPane('#p-pod', D.pod, null, 'Enter these pod numbers in Success.co',\n      'These count the whole pod’s activity and are scored under your name.');\n  }\n  Object.keys(D.members||{}).forEach(m=>{\n    buildPane('#p-'+m, D.members[m].rows, D.members[m].queues, 'Their numbers this week',\n      D.members[m].name + ' — for you as pod lead. They have their own copy of this.');\n  });\n  if(DIG) digDraw();                      // the dig tab is on the same window as everything else\n}\n\ndocument.addEventListener('DOMContentLoaded',()=>{\n  digSetup();\n  rangeSetup();                           // calls renderAll() with the default window\n  document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{\n    document.querySelectorAll('.tabs button').forEach(x=>x.setAttribute('aria-selected',x===b));\n    document.querySelectorAll('.pane').forEach(p=>p.classList.toggle('on',p.id==='p-'+b.dataset.t));\n  });\n  // Every row list on the page that can carry retention rows: mine, the pod's, each member's.\n  const lists = () => [D.individual, D.pod || []].concat(Object.keys(D.members || {}).map(m => D.members[m].rows));\n  const hasRet = () => lists().some(l => l.some(r => /^#17/.test(r.mid)));\n  const failRet = () => { lists().forEach(l => l.forEach(r => { if (/^#17/.test(r.mid))\n      r.note = 'The retention figures could not be loaded just now — reload the page to try again.'; }));\n    renderAll(); };\n  const swap = (list, fresh) => (fresh || []).forEach(nr => {\n    const i = list.findIndex(r => r.mid === nr.mid); if (i >= 0) list[i] = nr; });\n  if (!D.retUrl && hasRet()) failRet();\n  if (D.retUrl && hasRet()) {\n    fetch(D.retUrl, { credentials: 'same-origin' })\n      .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })\n      .then(j => {\n        swap(D.individual, j.rows);\n        if (D.pod) swap(D.pod, j.pod);\n        Object.keys(j.members || {}).forEach(m => { if (D.members && D.members[m]) swap(D.members[m].rows, j.members[m]); });\n        renderAll();\n      })\n      .catch(failRet);\n  }\n});\n</script>\n";
+    var JS = "\n<script>\nconst D = __PAYLOAD__;\nconst $ = s => document.querySelector(s);\nconst el = (t,c,x)=>{const n=document.createElement(t);if(c)n.className=c;\n  if(x!==undefined)n.textContent=x;return n;};\n/* The week column to highlight on the All view. Follows the same rule as the\n   default window: the last week that actually had working hours. */\nlet WEEK = D.weeks.length-1;\n\nfunction cls(v,t,u,inv){\n  if(v==null||t==null) return 'nu';\n  if(inv) return v<t?'ok':(v===t?'wa':'cr');\n  if(u==='count') return v>=t?'ok':(v>0?'wa':'cr');\n  if(u==='$') return v>=t?'ok':(v>=t*0.7?'wa':'cr');\n  return v>=t?'ok':(v>=t-15?'wa':'cr');\n}\nfunction fmt(v,u){\n  if(v==null) return '\u2014';\n  if(u==='$') return '$'+Math.round(v).toLocaleString();\n  if(u==='count') return String(v);\n  return v+'%';\n}\n\n/* The numbers to type into Success.co. These follow the date window like everything\n   else, so what you read here is what the rest of the page is showing. */\nfunction enterBox(mount, rows, heading){\n  const box = el('div','enter');\n  const lbl = RANGE ? (RANGE[0]+' to '+RANGE[1]) : D.weeks[WEEK];\n  box.appendChild(el('h3', null, heading));\n  box.appendChild(el('p','lede','These are the figures for '+lbl+\n    '. Type them straight into Success.co.'));\n  const t=el('table'), th=el('thead'), tr=el('tr');\n  ['Measurable','Target','Your number'].forEach((h,i)=>tr.appendChild(el('th',i==2?'n':null,h)));\n  th.appendChild(tr); t.appendChild(th);\n  const tb=el('tbody');\n  rows.forEach(r=>{\n    const row=el('tr');\n    row.appendChild(el('td',null,r.name));\n    row.appendChild(el('td',null,r.target==null?'\u2014':fmt(r.target,r.unit)));\n    const td=el('td','n');\n    const v = RANGE\n      ? (r.obs==null ? null : foldObs(r.obs, r.mode, RANGE[0], RANGE[1]))\n      : r.weekly[WEEK];\n    const sp = el('span','cell '+cls(v,r.target,r.unit,r.invert), fmt(v,r.unit));\n    if(RANGE && r.obs==null)\n      sp.title='A current position, not a weekly rate \u2014 it does not rescope to a window.';\n    td.appendChild(sp);\n    row.appendChild(td); tb.appendChild(row);\n  });\n  t.appendChild(tb); box.appendChild(t);\n  mount.appendChild(box);\n}\n\nfunction rowTable(mount, rows){\n  if(!rows.length){ mount.appendChild(el('div','empty','No measurables on this view.')); return; }\n  const t=el('table'), th=el('thead'), tr=el('tr');\n  const heads = RANGE ? ['Measurable','Target', RANGE[0]+' \u2192 '+RANGE[1]]\n                      : ['Measurable','Target',...D.weeks];\n  heads.forEach((h,i)=>tr.appendChild(el('th',i>=2?'n':null,h)));\n  th.appendChild(tr); t.appendChild(th);\n  const tb=el('tbody');\n  rows.forEach(r=>{\n    const row=el('tr');\n    const c=el('td');\n    c.appendChild(el('strong',null,r.name));\n    c.appendChild(document.createElement('br'));\n    c.appendChild(el('span','mid', r.mid+' \u00b7 '+r.detail));\n    if(r.note) c.appendChild(el('div','note', r.note));\n    row.appendChild(c);\n    row.appendChild(el('td','n', r.target==null?'\u2014':fmt(r.target,r.unit)));\n    if(RANGE){\n      const td=el('td','n');\n      if(r.obs==null){\n        // A position, not a rate -- retention score, the open backlog. There is no\n        // honest way to recompute it for an arbitrary window, so it says so.\n        const sp=el('span','cell','\u2014');\n        sp.title='This is a current position, not a weekly rate \u2014 it does not rescope.';\n        td.appendChild(sp);\n      } else {\n        const v=foldObs(r.obs, r.mode, RANGE[0], RANGE[1]);\n        td.appendChild(el('span','cell '+cls(v,r.target,r.unit,r.invert), fmt(v,r.unit)));\n      }\n      row.appendChild(td);\n    } else {\n      r.weekly.forEach((v,i)=>{\n        const td=el('td','n');\n        const sp=el('span','cell '+cls(v,r.target,r.unit,r.invert), fmt(v,r.unit));\n        if(i===WEEK) sp.style.outline='2px solid var(--accent)';\n        if((D.closedWeeks||[]).indexOf(i)>=0){\n          sp.textContent='\u2014'; sp.className='cell';\n          sp.title='Office closed all week'+(((D.closedWhy||{})[i])?' \u2014 '+D.closedWhy[i]:'')+'. No working hours, so nothing to measure.';\n        }\n        td.appendChild(sp); row.appendChild(td);\n      });\n    }\n    tb.appendChild(row);\n  });\n  t.appendChild(tb);\n  const s=el('div','scroll'); s.appendChild(t); mount.appendChild(s);\n}\n\nfunction queueBlock(mount, q, key){\n  const all = q.rows;\n  const card = el('div','card');\n  card.appendChild(el('h3', null, q.title));\n  card.appendChild(el('p','lede', q.why));\n  const bar = el('div'); bar.style.cssText='display:flex;gap:9px;align-items:center;margin-bottom:10px';\n  const cnt = el('span','mid'); bar.appendChild(cnt);\n  card.appendChild(bar);\n  const host = el('div','tall'); card.appendChild(host);\n  function draw(){\n    // The one global window decides this list too -- no second picker to disagree with it.\n    const rows = all.filter(inRange);\n    cnt.textContent = rows.length+' of '+all.length+' row'+(all.length===1?'':'s')\n                    + (RANGE ? ' in this window' : '');\n    host.innerHTML='';\n    if(!rows.length){ host.appendChild(el('div','empty',\n      RANGE ? 'Nothing in this date window.' : 'Nothing here \u2014 clean sheet.')); return; }\n    const t=el('table'), th=el('thead'), tr=el('tr');\n    q.cols.forEach(c=>tr.appendChild(el('th',null,c)));\n    th.appendChild(tr); t.appendChild(th);\n    const tb=el('tbody');\n    rows.slice(0,400).forEach(r=>{\n      const row=el('tr');\n      r.forEach(cell=>{\n        const td=el('td');\n        if(typeof cell==='string' && cell.startsWith('http')){\n          const a=el('a','open','NetSuite \u2192'); a.href=cell; a.target='_blank'; a.rel='noopener';\n          td.appendChild(a);\n        } else td.textContent = cell==null?'':cell;\n        row.appendChild(td);\n      });\n      tb.appendChild(row);\n    });\n    t.appendChild(tb); host.appendChild(t);\n  }\n  draw();\n  mount.appendChild(card);\n  return ()=>draw();\n}\n\n/* ---- period filter ------------------------------------------------------\n   Every row ships its own observations as [date, numerator, denominator], with\n   the business-hours arithmetic already applied upstream. So rescoping a number\n   is a date comparison and a sum -- the clock, the holiday calendar and the\n   closure rules are never re-implemented here and cannot drift from the build.\n   This fold was cross-checked against all 198 precomputed weekly figures. */\nvar RANGE = null;          // [start, end] inclusive, or null for \"All\"\n\n/* One date rule for the whole page. Every list is filtered by scanning its row for\n   a YYYY-MM-DD and comparing; every scorecard row is folded over the same window.\n   Sara, 9 Oct: one filter on every tab, not three that disagree. */\nvar DATE_RE = /(\\d{4}-\\d{2}-\\d{2})/;\nfunction rowDate(r){\n  for(var i=0;i<r.length;i++){\n    var c=r[i];\n    if(typeof c==='string'){\n      var m=c.match(DATE_RE);\n      if(m && c.indexOf('netsuite.com')<0) return m[1];   // links carry digits too\n    }\n  }\n  return null;\n}\nfunction inRange(r){\n  if(!RANGE) return true;\n  var d=rowDate(r);\n  if(!d) return false;                 // undated row cannot be placed in a window\n  return d>=RANGE[0] && d<=RANGE[1];\n}\n\nfunction rnd(x){const f=Math.floor(x);return (x-f===0.5)?(f%2===0?f:f+1):Math.round(x);}\nfunction foldObs(o, mode, a, b){\n  let n=0, den=0;\n  for(let i=0;i<o.length;i++){\n    const d=o[i][0];\n    if(!d) continue;\n    if(a && d<a) continue;\n    if(b && d>b) continue;\n    n += o[i][1]; den += o[i][2];\n  }\n  if(mode==='pct') return den ? rnd(n/den*100) : null;\n  return mode==='sum' ? rnd(n) : n;\n}\n\n/* ---- the one date filter ------------------------------------------------\n   Sara, 9 Oct: the same presets on every tab, defaulting to last week.\n   \"Last week\" means the most recent COMPLETED week that had working hours. The\n   plain last calendar week can be a full closure -- 28 Sep-4 Oct 2026 was Succos --\n   and defaulting to it opens the file on a board of dashes that reads as broken.\n   Skipping it is one line; the label always names the window it landed on, and\n   says so when a closed week was stepped over. Set SKIP_CLOSED=false for strict\n   last-calendar-week. */\nvar SKIP_CLOSED = true;\n\nfunction lastScoredWeek(){   /* also sets which column the All view outlines */\n  const wr = D.weekRanges || [], cw = D.closedWeeks || [];\n  for(let i=wr.length-1; i>=0; i--){\n    if(SKIP_CLOSED && cw.indexOf(i)>=0) continue;\n    return i;\n  }\n  return -1;\n}\n\nfunction iso(d){ return d.toISOString().slice(0,10); }\n\nfunction applyRange(kind){\n  const f=$('#pf'), t=$('#pt'), custom = kind==='c';\n  f.classList.toggle('hid', !custom); t.classList.toggle('hid', !custom);\n  let lab='';\n  if(kind==='all'){\n    RANGE=null;\n    lab='All four weeks \u00b7 '+D.span[0]+' to '+D.span[1]+' \u00b7 trend by week';\n  } else if(kind==='lw'){\n    const i=lastScoredWeek();\n    if(i<0){ RANGE=null; lab='No week with working hours in range.'; }\n    else {\n      RANGE=D.weekRanges[i].slice();\n      lab='Last week \u00b7 '+RANGE[0]+' to '+RANGE[1];\n      const skipped=(D.weekRanges.length-1)-i;\n      if(skipped>0) lab+=' \u2014 the '+(skipped===1?'week':skipped+' weeks')+\n        ' after it had no working hours (office closed), so nothing to show there';\n    }\n  } else if(custom){\n    RANGE = f.value ? [f.value, t.value || D.asOf] : null;\n    lab = RANGE ? ('Showing '+RANGE[0]+' to '+RANGE[1]) : 'Pick a start date';\n  } else {\n    const n=+kind, st=new Date(D.asOf); st.setDate(st.getDate()-n);\n    RANGE=[iso(st), D.asOf];\n    lab='Last '+n+' days \u00b7 '+RANGE[0]+' to '+RANGE[1];\n  }\n  $('#perlab').textContent=lab;\n  renderAll();\n}\n\nfunction rangeSetup(){\n  document.querySelectorAll('#rpre button').forEach(function(b){\n    b.onclick=function(){\n      document.querySelectorAll('#rpre button').forEach(function(x){\n        x.setAttribute('aria-pressed', x===b)});\n      applyRange(b.dataset.r);\n    };\n  });\n  [$('#pf'),$('#pt')].forEach(function(e){ e.onchange=function(){ applyRange('c'); }; });\n  const li = lastScoredWeek();\n  if(li >= 0) WEEK = li;                  // highlight the same week the default lands on\n  applyRange('lw');                       // the default, every time the file opens\n}\n\nconst redraws = [];\nfunction buildPane(id, rows, queues, heading, lede){\n  const m = $(id); m.innerHTML='';\n  if(lede) m.appendChild(el('p','lede', lede));\n  if(rows && rows.length) enterBox(m, rows, heading);\n  if(rows && rows.length){ m.appendChild(el('h2',null,'Four-week trend')); rowTable(m, rows); }\n  if(queues){\n    m.appendChild(el('h2',null,'What to look at'));\n    Object.keys(queues).forEach(k=>{ redraws.push(queueBlock(m, queues[k], k)); });\n  }\n}\n\n/* ---- Dig into the data -------------------------------------------------\n   Same shape as the team dashboard: one picker, a search box, a date window\n   with presets, and the records underneath. Sectioned into what is yours and\n   what belongs to nobody, because the second group is the one that rots. */\nvar DIG = null;\nfunction digSetup(){\n  const mine = D.queues || {}, un = D.unowned || {};\n  if(!Object.keys(mine).length && !Object.keys(un).length) return;\n  DIG = Object.assign({}, mine, un);\n  const sel = $('#dsel');\n  function group(label, obj){\n    const keys = Object.keys(obj);\n    if(!keys.length) return;\n    const g = el('optgroup'); g.label = label;\n    keys.forEach(function(k){\n      const o = el('option'); o.value = k;\n      o.dataset.base = obj[k].title;      // count is filled in by digCounts()\n      g.appendChild(o);\n    });\n    sel.appendChild(g);\n  }\n  group('Yours to work', mine);\n  group('Nobody owns these', un);\n  sel.onchange = digDraw;\n  $('#dfind').oninput = digDraw;\n  digDraw();\n}\n\n/* The count beside each list is what the CURRENT window holds, not the all-time total.\n   It read as a fixed number before and contradicted the table underneath it. */\nfunction digCounts(){\n  const sel = $('#dsel');\n  if(!sel) return;\n  Array.prototype.forEach.call(sel.options, function(o){\n    const q = DIG[o.value];\n    if(!q || !o.dataset.base) return;\n    o.textContent = o.dataset.base + ' (' + q.rows.filter(inRange).length + ')';\n  });\n}\n\nfunction digDraw(){\n  const k = $('#dsel').value, q = DIG[k];\n  if(!q) return;\n  $('#dtitle').textContent = q.title;\n  $('#dwhy').textContent = q.why;\n  const term = $('#dfind').value.toLowerCase();\n  const rows = q.rows.filter(function(r){\n    if(term && !r.join(' ').toLowerCase().includes(term)) return false;\n    return inRange(r);\n  });\n  $('#dcount').textContent = rows.length + ' of ' + q.rows.length + ' records';\n  digCounts();\n  const host = $('#dtable'); host.innerHTML='';\n  const t = el('table'), th = el('thead'), tr = el('tr');\n  q.cols.forEach(function(c){ tr.appendChild(el('th',null,c)); });\n  th.appendChild(tr); t.appendChild(th);\n  const tb = el('tbody');\n  if(!rows.length){\n    const r0 = el('tr'), td = el('td',null,\n      RANGE ? 'Nothing in this date window.' : 'Nothing here \u2014 this queue is clear.');\n    td.colSpan = q.cols.length; r0.appendChild(td); tb.appendChild(r0);\n  }\n  rows.slice(0,800).forEach(function(r){\n    const row = el('tr');\n    r.forEach(function(cell,i){\n      const td = el('td');\n      if(typeof cell==='string' && cell.indexOf('http')===0){\n        const a2 = el('a',null,'open'); a2.href=cell; a2.target='_blank';\n        a2.rel='noopener'; td.appendChild(a2);\n      } else td.textContent = cell==null ? '' : cell;\n      row.appendChild(td);\n    });\n    tb.appendChild(row);\n  });\n  t.appendChild(tb); host.appendChild(t);\n}\n\nfunction renderAll(){\n  redraws.length=0;\n  buildPane('#p-me', D.individual, null,\n    'Enter these in Success.co',\n    'Your own measurables. Nobody else\u2019s numbers appear in this file.');\n  if(D.pod && D.pod.length){\n    buildPane('#p-pod', D.pod, null, 'Enter these pod numbers in Success.co',\n      'These count the whole pod\u2019s activity and are scored under your name.');\n  }\n  Object.keys(D.members||{}).forEach(m=>{\n    buildPane('#p-'+m, D.members[m].rows, D.members[m].queues, 'Their numbers this week',\n      D.members[m].name + ' \u2014 for you as pod lead. They have their own copy of this.');\n  });\n  if(DIG) digDraw();                      // the dig tab is on the same window as everything else\n}\n\ndocument.addEventListener('DOMContentLoaded',()=>{\n  digSetup();\n  rangeSetup();                           // calls renderAll() with the default window\n  document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{\n    document.querySelectorAll('.tabs button').forEach(x=>x.setAttribute('aria-selected',x===b));\n    document.querySelectorAll('.pane').forEach(p=>p.classList.toggle('on',p.id==='p-'+b.dataset.t));\n  });\n});\n</script>\n";
 
     function esc(s) {
         return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -2632,73 +2609,99 @@ function (query, runtime, file, cache, url, log) {
             .replace(/&/g, '\\u0026').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
     }
 
-    /**
-     * @param {Object} pay      person payload (engine.personPayload)
-     * @param {Object} o        { stamp, notices:[string], adminBar: html|null }
-     */
-    function render(pay, o) {
-        o = o || {};
-        var full = pay.meFull;
-        var DIGPANE = '<section class="pane" id="p-dig">'
-            + '<p class="lede">Every number on your scorecard has the records behind it here. '
-            + 'Pick a list or search it; the date window at the top of the page applies here too. Open any row straight in '
-            + 'NetSuite. The second group belongs to nobody &mdash; those are the ones that '
-            + 'sit longest, so they are on everyone&rsquo;s page.</p>'
+    var CONTROLS = '<div class="controls"><label class="lab">Dates</label>'
+        + '<span id="rpre" class="pre">'
+        + '<button data-r="lw" aria-pressed="true">Last week</button>'
+        + '<button data-r="14">14d</button><button data-r="30">30d</button>'
+        + '<button data-r="90">90d</button><button data-r="all">All</button>'
+        + '<button data-r="c">Custom</button></span>'
+        + '<input type="date" id="pf" class="hid"><input type="date" id="pt" class="hid">'
+        + '<span class="mid" id="perlab"></span></div>'
+        + '<p class="stamp">This window applies to every tab &mdash; the measurables, '
+        + 'the lists underneath them and Dig into the data. Business hours only '
+        + '(Mon&ndash;Thu 9&ndash;5, Fri 9&ndash;1 ET), holidays and closures excluded.</p>';
+    function digPane(lede, ph) {
+        return '<section class="pane" id="p-dig">'
+            + '<p class="lede">' + lede + '</p>'
             + '<div class="digctl">'
             + '<select id="dsel"></select>'
-            + '<input type="search" id="dfind" placeholder="Search &mdash; customer, subject, '
-            + 'reference&hellip;">'
+            + '<input type="search" id="dfind" placeholder="Search &mdash; customer, subject, ' + ph + 'reference&hellip;">'
             + '</div>'
             + '<div class="digctl">'
             + '<span class="dcount" id="dcount"></span>'
             + '</div>'
             + '<h2 id="dtitle"></h2><p class="why" id="dwhy"></p>'
             + '<div id="dtable"></div></section>';
+    }
 
-        var tabs = [['me', 'My scorecard']];
-        var panes = ['<section class="pane on" id="p-me"></section>'];
-        var isLead = pay.pod && pay.pod.length;
-        if (isLead) {
-            tabs.push(['pod', 'My pod']);
-            panes.push('<section class="pane" id="p-pod"></section>');
-            Object.keys(pay.members || {}).forEach(function (m) {
-                tabs.push([m, esc(pay.members[m].name.split(' ')[0])]);
-                panes.push('<section class="pane" id="p-' + m + '"></section>');
+    /**
+     * The three layouts personal.py emits, from one payload shape:
+     *   kind 'director' -> build_sara()   (team rows, a tab per pod and per person)
+     *   kind 'podlead'  -> build(who, include_pod=True)
+     *   kind 'rep'      -> build(who)
+     * @param {Object} o  { kind, stamp, tzNote, notices:[string], adminBar: html|null }
+     */
+    function render(pay, o) {
+        o = o || {};
+        var kind = o.kind || 'rep', full = pay.meFull, tabs, panes, h1, sub, dig, credit;
+        if (kind === 'director') {
+            tabs = [['me', 'My team rows']];
+            panes = ['<section class="pane on" id="p-me"></section>'];
+            Object.keys(pay.members || {}).forEach(function (k) {
+                var label = k.indexOf('pod_') === 0 ? k.slice(4) + ' pod' : String(pay.members[k].name).split(' ')[0];
+                tabs.push([k, label]);
+                panes.push('<section class="pane" id="p-' + esc(k) + '"></section>');
             });
+            h1 = 'Weekly scorecard &middot; team';
+            sub = 'Your rows to enter, then the same four weeks read by pod and by '
+                + 'person. Every rep also has their own file showing only themselves.';
+            dig = digPane('Every number on the board, with the records behind it. '
+                + 'Pick a list, narrow it by date or search, and open any row in NetSuite. '
+                + 'Each rep has the same tab on their own file, scoped to their work.', 'rep, ');
+            credit = 'The phone, service and retention dashboards stay where they '
+                + 'are &mdash; this does not try to replace them. It carries the scorecard rows and '
+                + 'the evidence behind them, and you open those for the deep dive.';
+        } else {
+            tabs = [['me', 'My scorecard']];
+            panes = ['<section class="pane on" id="p-me"></section>'];
+            if (kind === 'podlead') {
+                tabs.push(['pod', 'My pod']);
+                panes.push('<section class="pane" id="p-pod"></section>');
+                Object.keys(pay.members || {}).forEach(function (m) {
+                    tabs.push([m, String(pay.members[m].name).split(' ')[0]]);
+                    panes.push('<section class="pane" id="p-' + esc(m) + '"></section>');
+                });
+            }
+            h1 = 'Weekly scorecard &middot; ' + esc(full);
+            sub = kind === 'podlead'
+                ? 'This file covers you and the ' + esc(pay.podName) + ' pod you lead. Each member also has their own copy.'
+                : 'This file covers you only. No other rep\u2019s numbers, names or records appear anywhere in it.';
+            dig = digPane('Every number on your scorecard has the records behind it here. '
+                + 'Pick a list or search it; the date window at the top of the page applies here too. Open any row straight in '
+                + 'NetSuite. The second group belongs to nobody &mdash; those are the ones that '
+                + 'sit longest, so they are on everyone&rsquo;s page.', '');
+            credit = 'Every figure is computed from NetSuite records, not typed in. '
+                + 'Open any row in the lists to see the record behind it. '
+                + 'Where something cannot be measured honestly it shows a dash and says why &mdash; '
+                + 'a blank is never a zero.';
         }
         tabs.push(['dig', 'Dig into the data']);
-        panes.push(DIGPANE);
+        panes.push(dig);
         var tabhtml = tabs.map(function (t, i) {
-            return '<button data-t="' + t[0] + '" role="tab" aria-selected="' + (i === 0 ? 'true' : 'false') + '">' + t[1] + '</button>';
+            return '<button data-t="' + esc(t[0]) + '" role="tab" aria-selected="' + (i === 0 ? 'true' : 'false') + '">' + esc(t[1]) + '</button>';
         }).join('');
-        var scope = o.scope || (isLead
-            ? 'This file covers you and the ' + esc(pay.podName) + ' pod you lead. Each member also has their own copy.'
-            : 'This file covers you only. No other rep’s numbers, names or records appear anywhere in it.');
-
         var notices = (o.notices || []).map(function (n) { return '<div class="gap">' + esc(n) + '</div>'; }).join('');
-
         return HEAD.replace('__TITLE__', esc(full))
-            + '<h1>Weekly scorecard &middot; ' + esc(full) + '</h1>'
-            + '<p class="sub">' + scope + '</p>'
+            + (o.adminBar || '')
+            + '<h1>' + h1 + '</h1>'
+            + '<p class="sub">' + sub + '</p>'
             + '<p class="stamp">Royal Bag &middot; ' + esc(o.stamp || '') + ' &middot; live NetSuite</p>'
-            + (o.adminBar || '') + notices
-            + '<div class="controls"><label class="lab">Dates</label>'
-            + '<span id="rpre" class="pre">'
-            + '<button data-r="lw" aria-pressed="true">Last week</button>'
-            + '<button data-r="14">14d</button><button data-r="30">30d</button>'
-            + '<button data-r="90">90d</button><button data-r="all">All</button>'
-            + '<button data-r="c">Custom</button></span>'
-            + '<input type="date" id="pf" class="hid"><input type="date" id="pt" class="hid">'
-            + '<span class="mid" id="perlab"></span></div>'
-            + '<p class="stamp">This window applies to every tab &mdash; the measurables, '
-            + 'the lists underneath them and Dig into the data. Business hours only '
-            + '(Mon&ndash;Thu 9&ndash;5, Fri 9&ndash;1 ET), holidays and closures excluded.</p>'
+            + (o.tzNote ? '<p class="stamp">' + esc(o.tzNote) + '</p>' : '')
+            + notices
+            + CONTROLS
             + '<div class="tabs" role="tablist">' + tabhtml + '</div>'
             + panes.join('')
-            + '<div class="credit">Every figure is computed from NetSuite records, not typed in. '
-            + 'Open any row in the lists to see the record behind it. '
-            + 'Where something cannot be measured honestly it shows a dash and says why &mdash; '
-            + 'a blank is never a zero.</div>'
+            + '<div class="credit">' + credit + '</div>'
             + '</div>' + JS.replace('__PAYLOAD__', function () { return safeJson(pay); })
             + '</body></html>';
     }
@@ -2712,17 +2715,20 @@ function (query, runtime, file, cache, url, log) {
     return { render: render, message: message };
 })();
 
-    }
-
-    // ===================================================================== 5. SUITELET
+    // ================================================================== the Suitelet
 
 
+    var E = ENGINE, PAGE = PAGEMOD;      // bundled below this file by the build step
     var EASTERN = 'America/New_York';
+    var DIRECTOR_DEFAULT = [7];          // Sara Ziegler
+    var ADMIN_DEFAULT = [546334];        // Nabeegh Ahmed -- used when custscript_rb_sc_admins is blank
 
     // ------------------------------------------------------------ SuiteQL
     // PAGINATION IS NOT OPTIONAL. message, transaction, customer and supportcase
     // all run to thousands of rows; one un-paged call returns a page and looks complete.
+    var SQL_COUNT = 0;
     function runAll(sql) {
+        SQL_COUNT++;
         var out = [];
         var paged = query.runSuiteQLPaged({ query: sql, pageSize: 1000 });
         paged.pageRanges.forEach(function (r) {
@@ -2739,86 +2745,199 @@ function (query, runtime, file, cache, url, log) {
     }
     function d(isoStr) { return "TO_DATE('" + isoStr + "','YYYY-MM-DD')"; }
     function addDays(isoStr, n) { return E.iso(E.P(isoStr) + n * E.DAY); }
+    var TS = "'YYYY-MM-DD HH24:MI:SS'";
 
+    // ------------------------------------------------------------ time zones
+    // What each table hands back, measured on this account (5 Nov 2026):
+    //   message.messagedate                   -> UTC
+    //   phonecall.createddate                 -> US Eastern wall time
+    //   supportcase / customer / transaction  -> the VIEWER's NetSuite time-zone preference
+    // The engine runs on the office clock (Eastern), so viewer-zone fields are moved
+    // to Eastern before anything is computed, and list times are shown back in the
+    // viewer's own zone at the end.
+    var TZ_TABLE = {              // standard offset (hours), DST rule
+        'America/New_York': [-5, 'us'], 'US/Eastern': [-5, 'us'], 'America/Detroit': [-5, 'us'],
+        'America/Indiana/Indianapolis': [-5, 'us'], 'America/Toronto': [-5, 'us'],
+        'America/Chicago': [-6, 'us'], 'US/Central': [-6, 'us'], 'America/Winnipeg': [-6, 'us'],
+        'America/Denver': [-7, 'us'], 'US/Mountain': [-7, 'us'], 'America/Phoenix': [-7, null],
+        'America/Los_Angeles': [-8, 'us'], 'US/Pacific': [-8, 'us'], 'America/Vancouver': [-8, 'us'],
+        'America/Anchorage': [-9, 'us'], 'Pacific/Honolulu': [-10, null],
+        'Europe/London': [0, 'eu'], 'Europe/Dublin': [0, 'eu'], 'Europe/Lisbon': [0, 'eu'],
+        'Europe/Paris': [1, 'eu'], 'Europe/Berlin': [1, 'eu'], 'Europe/Amsterdam': [1, 'eu'],
+        'Europe/Madrid': [1, 'eu'], 'Europe/Rome': [1, 'eu'], 'Europe/Warsaw': [1, 'eu'],
+        'Europe/Kiev': [2, 'eu'], 'Europe/Kyiv': [2, 'eu'], 'Europe/Bucharest': [2, 'eu'],
+        'Asia/Jerusalem': [2, 'il'], 'Asia/Tel_Aviv': [2, 'il'],
+        'Asia/Karachi': [5, null], 'Asia/Kolkata': [5.5, null], 'Asia/Calcutta': [5.5, null],
+        'Asia/Manila': [8, null], 'Asia/Shanghai': [8, null], 'Asia/Dubai': [4, null], 'UTC': [0, null], 'GMT': [0, null]
+    };
+    function nthSun(y, m0, n) {   // n-th Sunday (n=-1: last) of month, as UTC ms of 00:00
+        if (n > 0) { var f = new Date(Date.UTC(y, m0, 1)).getUTCDay(); return Date.UTC(y, m0, 1 + ((7 - f) % 7) + 7 * (n - 1)); }
+        var last = new Date(Date.UTC(y, m0 + 1, 0)); return Date.UTC(y, m0, last.getUTCDate() - last.getUTCDay());
+    }
+    function dstOn(rule, std, utc) {
+        var y = new Date(utc).getUTCFullYear(), H = 3600000;
+        if (rule === 'us') {          // 2nd Sun Mar 02:00 local std -> 1st Sun Nov 02:00 local dst
+            var a = nthSun(y, 2, 2) + 2 * H - std * H, b = nthSun(y, 10, 1) + 2 * H - (std + 1) * H;
+            return utc >= a && utc < b;
+        }
+        if (rule === 'eu') { return utc >= nthSun(y, 2, -1) + H && utc < nthSun(y, 9, -1) + H; }
+        if (rule === 'il') {          // Friday before last Sunday of March 02:00 -> last Sunday Oct 02:00
+            return utc >= nthSun(y, 2, -1) - 2 * 86400000 + 2 * H - std * H && utc < nthSun(y, 9, -1) + 2 * H - (std + 1) * H;
+        }
+        return false;
+    }
+    var INTL_OK = null;
+    function intlOffset(tz, utc) {            // minutes; null when Intl/tz is unavailable
+        if (INTL_OK === false) return null;
+        try {
+            var f = new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit',
+                day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+            var p = {}; f.formatToParts(new Date(utc)).forEach(function (x) { p[x.type] = x.value; });
+            var wall = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute, +p.second);
+            INTL_OK = true;
+            return Math.round((wall - utc) / 60000);
+        } catch (e) { INTL_OK = false; return null; }
+    }
+    function zone(tz) {
+        var t = TZ_TABLE[tz];
+        var known = !!t || intlOffset(tz, Date.now()) != null;
+        function off(utc) {                   // minutes east of UTC at instant utc
+            if (t) return (t[0] + (dstOn(t[1], t[0], utc) ? 1 : 0)) * 60;
+            var m = intlOffset(tz, utc);
+            return m == null ? (-5 + (dstOn('us', -5, utc) ? 1 : 0)) * 60 : m;
+        }
+        return {
+            tz: tz, known: known,
+            toUtc: function (wall) { var u = wall - off(wall) * 60000; return wall - off(u) * 60000; },
+            fromUtc: function (utc) { return utc + off(utc) * 60000; }
+        };
+    }
+    var ET = zone(EASTERN);
+    function pad(n) { return (n < 10 ? '0' : '') + n; }
+    function stamp(ms, withSec) {
+        var x = new Date(ms);
+        return x.getUTCFullYear() + '-' + pad(x.getUTCMonth() + 1) + '-' + pad(x.getUTCDate()) + ' '
+            + pad(x.getUTCHours()) + ':' + pad(x.getUTCMinutes()) + (withSec ? ':' + pad(x.getUTCSeconds()) : '');
+    }
+    /** viewer wall-clock string -> Eastern wall-clock string, same format */
+    function viewerToEt(V, s) {
+        if (!s || V.tz === EASTERN) return s;
+        var ms = E.P(s);
+        if (isNaN(ms)) return s;
+        return stamp(ET.fromUtc(V.toUtc(ms)), s.length > 16);
+    }
+    function shiftFields(rows, V, fields) {
+        if (V.tz === EASTERN) return rows;
+        rows.forEach(function (r) { fields.forEach(function (f) { if (r[f]) r[f] = viewerToEt(V, String(r[f])); }); });
+        return rows;
+    }
+    /** Eastern 'YYYY-MM-DD HH:MM' list times -> the viewer's own zone, for display only. */
+    var DT16 = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
+    function displayInViewerZone(qs, V) {
+        if (V.tz === EASTERN || !qs) return;
+        Object.keys(qs).forEach(function (k) {
+            var q = qs[k];
+            if (!q || !q.rows) return;
+            q.rows.forEach(function (r) {
+                for (var i = 0; i < r.length; i++)
+                    if (typeof r[i] === 'string' && DT16.test(r[i])) r[i] = stamp(V.fromUtc(ET.toUtc(E.P(r[i] + ':00'))), false);
+            });
+        });
+    }
+
+    // ------------------------------------------------------------ the pull
     /** Every query, from pull.py, with the windows derived from today. */
-    function pull(weeks, today) {
+    function pull(weeks, today, V) {
         var W = {
             msg_from: addDays(weeks[0][0], -14), msg_to: addDays(today, 2),    // tail PAST today: late replies
             case_from: addDays(weeks[0][0], -14), case_to: addDays(today, 1),
             call_from: addDays(weeks[0][0], -14), call_to: addDays(today, 1),
-            lead_from: addDays(today, -96),                                     // the 90-day period filter has range
-            order_from: weeks[0][0], to: addDays(today, 1)
+            lead_from: addDays(today, -96),                                     // the 90-day preset has range
+            order_from: addDays(today, -96), to: addDays(today, 1)
         };
         var t0 = Date.now(), data = {};
 
         // ~1,600 rows/week. NEVER aggregate on this table with a filter on author.
         data.messages = runAll(
             "SELECT id, author, entity, activity, transaction, incoming, subject, " +
-            "TO_CHAR(messagedate,'YYYY-MM-DD HH24:MI:SS') AS msgdate FROM message " +
-            "WHERE messagedate >= " + d(W.msg_from) + " AND messagedate < " + d(W.msg_to) +
-            // linked to no customer, ticket or transaction: no rule can ever use it
-            " AND NOT (entity IS NULL AND activity IS NULL AND transaction IS NULL) ORDER BY id");
+            "TO_CHAR(messagedate," + TS + ") AS msgdate FROM message " +
+            "WHERE messagedate >= " + d(W.msg_from) + " AND messagedate < " + d(W.msg_to) + " ORDER BY id");
 
         // supportfirstreply is populated on ~27% of cases, so first reply comes from messages.
-        data.cases = runAll(
-            "SELECT id, casenumber, title, company, assigned, status, category, " +
-            "TO_CHAR(datecreated,'YYYY-MM-DD HH24:MI:SS') AS created, " +
-            "TO_CHAR(enddate,'YYYY-MM-DD HH24:MI:SS') AS closed FROM supportcase " +
-            "WHERE datecreated >= " + d(W.case_from) + " AND datecreated < " + d(W.case_to) + " ORDER BY id");
+        // issue / sub-issue ride along: the order-accuracy measure reads them from the same rows.
+        data.cases = shiftFields(runAll(
+            "SELECT id, casenumber, title, issue, custevent_rb_ticket_sub_issue AS sub, company, assigned, status, category, " +
+            "TO_CHAR(datecreated," + TS + ") AS created, TO_CHAR(enddate," + TS + ") AS closed FROM supportcase " +
+            "WHERE datecreated >= " + d(W.case_from) + " AND datecreated < " + d(W.case_to) + " ORDER BY id"), V, ['created', 'closed']);
 
-        // The live open backlog — status NOT IN (5,10) = not Closed, not Spam. Aggregates on
-        // message are safe here because the filter is activity = <id>, not author.
-        data.openCases = runAll(
+        // The live open backlog -- status NOT IN (5,10) = not Closed, not Spam.
+        data.openCases = shiftFields(runAll(
             "SELECT c.id, c.casenumber, c.company, c.assigned, c.status, c.category, c.title, " +
-            "TO_CHAR(c.datecreated,'YYYY-MM-DD HH24:MI:SS') AS created, " +
-            "TO_CHAR(c.lastmodifieddate,'YYYY-MM-DD HH24:MI:SS') AS touched, " +
-            "NVL(x.out_n, 0) AS out_n, NVL(x.in_n, 0) AS in_n, x.last_out_utc, x.last_in_utc " +
-            "FROM supportcase c LEFT JOIN (" +
-            "  SELECT m.activity AS a, SUM(CASE WHEN m.incoming='F' THEN 1 ELSE 0 END) AS out_n, " +
-            "  SUM(CASE WHEN m.incoming='T' THEN 1 ELSE 0 END) AS in_n, " +
-            "  TO_CHAR(MAX(CASE WHEN m.incoming='F' THEN m.messagedate END),'YYYY-MM-DD HH24:MI:SS') AS last_out_utc, " +
-            "  TO_CHAR(MAX(CASE WHEN m.incoming='T' THEN m.messagedate END),'YYYY-MM-DD HH24:MI:SS') AS last_in_utc " +
-            "  FROM message m WHERE m.activity IN (SELECT id FROM supportcase WHERE status NOT IN (5, 10) " +
-            "    AND datecreated >= TO_DATE('2026-01-01','YYYY-MM-DD')) GROUP BY m.activity) x ON x.a = c.id " +
-            "WHERE c.status NOT IN (5, 10) AND c.datecreated >= TO_DATE('2026-01-01','YYYY-MM-DD') ORDER BY c.id");
+            "TO_CHAR(c.datecreated," + TS + ") AS created, TO_CHAR(c.lastmodifieddate," + TS + ") AS touched, " +
+            "(SELECT COUNT(*) FROM message m WHERE m.activity = c.id AND m.incoming='F') AS out_n, " +
+            "(SELECT COUNT(*) FROM message m WHERE m.activity = c.id AND m.incoming='T') AS in_n, " +
+            "(SELECT TO_CHAR(MAX(m.messagedate)," + TS + ") FROM message m WHERE m.activity = c.id AND m.incoming='F') AS last_out_utc, " +
+            "(SELECT TO_CHAR(MAX(m.messagedate)," + TS + ") FROM message m WHERE m.activity = c.id AND m.incoming='T') AS last_in_utc " +
+            "FROM supportcase c WHERE c.status NOT IN (5, 10) AND c.datecreated >= TO_DATE('2026-01-01','YYYY-MM-DD')" +
+            " ORDER BY c.id"), V, ['created', 'touched']);
+
+        // Tickets on a catch-all customer, for the routing diagnosis. Only the sender's
+        // DOMAIN leaves the server -- never the address.
+        data.catchall = shiftFields(runAll(
+            "SELECT id, title, status, category, LOWER(SUBSTR(email, INSTR(email,'@')+1)) AS dom, " +
+            "TO_CHAR(datecreated," + TS + ") AS created FROM supportcase WHERE company IN (28480, 50200) " +
+            "AND datecreated >= " + d(W.case_from) + " AND datecreated < " + d(W.case_to) + " ORDER BY id"), V, ['created']);
 
         // Use the _num sentiment field. The text list has a different id order and
-        // reading it silently swaps Neutral and Negative.
+        // reading it silently swaps Neutral and Negative. phonecall times are Eastern already.
         data.calls = runAll(
-            "SELECT id, owner, assigned, company, title, " +
-            "TO_CHAR(createddate,'YYYY-MM-DD HH24:MI:SS') AS created, " +
+            "SELECT id, owner, assigned, company, title, TO_CHAR(createddate," + TS + ") AS created, " +
             "custevent_rb_issue_category AS issue_cat, custevent_rb_action_required AS action, " +
             "custevent_rb_aiprocessed AS aiproc, custevent_rb_customer_sentiment_end_num AS sent_end " +
-            "FROM phonecall WHERE createddate >= " + d(W.call_from) + " AND createddate < " + d(W.call_to) +
-            " ORDER BY id");
+            "FROM phonecall WHERE createddate >= " + d(W.call_from) + " AND createddate < " + d(W.call_to) + " ORDER BY id");
 
         // Every new customer/prospect record IS a lead. entitystatus 22 = Spam.
-        data.customers = runAll(
+        data.customers = shiftFields(runAll(
             "SELECT id, salesrep, entitystatus, custentity_atlas_high_impact AS hvtflag, " +
-            "TO_CHAR(firstorderdate,'YYYY-MM-DD') AS firstorder, TO_CHAR(datecreated,'YYYY-MM-DD HH24:MI:SS') AS created " +
-            "FROM customer WHERE datecreated >= " + d(W.lead_from) + " AND datecreated < " + d(W.to) +
-            " ORDER BY id");
+            "TO_CHAR(datecreated," + TS + ") AS created, TO_CHAR(firstorderdate,'YYYY-MM-DD') AS firstorder " +
+            "FROM customer WHERE datecreated >= " + d(W.lead_from) + " AND datecreated < " + d(W.to) + " ORDER BY id"), V, ['created']);
 
-        data.quotes = runAll(
-            "SELECT id, tranid, entity, employee, status, foreigntotal, " +
-            "TO_CHAR(createddate,'YYYY-MM-DD HH24:MI:SS') AS created FROM transaction " +
-            "WHERE recordtype = 'estimate' AND createddate >= " + d(W.lead_from) +
-            " AND createddate < " + d(W.to) + " ORDER BY id");
+        data.quotes = shiftFields(runAll(
+            "SELECT id, tranid, entity, employee, status, foreigntotal, TO_CHAR(createddate," + TS + ") AS created " +
+            "FROM transaction WHERE recordtype = 'estimate' AND createddate >= " + d(W.lead_from) +
+            " AND createddate < " + d(W.to) + " ORDER BY id"), V, ['created']);
 
         // Opportunities only so they can be EXCLUDED from lead contact.
-        data.opps = runAll(
-            "SELECT id, tranid, entity, employee, TO_CHAR(createddate,'YYYY-MM-DD HH24:MI:SS') AS created " +
-            "FROM transaction WHERE recordtype = 'opportunity' AND createddate >= " + d(W.lead_from) +
-            " AND createddate < " + d(W.to) + " ORDER BY id");
+        data.opps = shiftFields(runAll(
+            "SELECT id, tranid, entity, employee, TO_CHAR(createddate," + TS + ") AS created FROM transaction " +
+            "WHERE recordtype = 'opportunity' AND createddate >= " + d(W.lead_from) + " AND createddate < " + d(W.to) +
+            " ORDER BY id"), V, ['created']);
 
         // THIS FILTER IS NOT A GUESS: it reproduces customsearch4450/4451 to the cent.
-        data.orders = runAll(
-            "SELECT id, tranid, entity, employee, status, foreigntotal, " +
-            "TO_CHAR(trandate,'YYYY-MM-DD') AS trandate, " +
-            "TO_CHAR(createddate,'YYYY-MM-DD HH24:MI:SS') AS created FROM transaction " +
-            "WHERE recordtype = 'salesorder' AND trandate >= " + d(W.order_from) +
-            " AND trandate < " + d(W.to) + " AND employee IS NOT NULL AND status <> 'A' " +
-            "AND (custbody_rb_blanket_so IS NULL OR custbody_rb_blanket_so <> 'T') ORDER BY id");
+        data.orders = shiftFields(runAll(
+            "SELECT id, tranid, entity, employee, status, foreigntotal, TO_CHAR(trandate,'YYYY-MM-DD') AS trandate, " +
+            "TO_CHAR(createddate," + TS + ") AS created FROM transaction WHERE recordtype = 'salesorder' " +
+            "AND trandate >= " + d(W.order_from) + " AND trandate < " + d(W.to) + " AND employee IS NOT NULL AND status <> 'A' " +
+            "AND (custbody_rb_blanket_so IS NULL OR custbody_rb_blanket_so <> 'T') ORDER BY id"), V, ['created']);
+
+        // Every order RAISED (the order-accuracy denominator), whatever its rep or status.
+        data.ordersAll = shiftFields(runAll(
+            "SELECT id, tranid, status, TO_CHAR(createddate," + TS + ") AS created FROM transaction " +
+            "WHERE recordtype = 'salesorder' AND createddate >= " + d(W.case_from) + " AND createddate < " + d(W.to) +
+            " ORDER BY id"), V, ['created']);
+
+        // How many customer records already carry each catch-all sender domain -- live from contacts.
+        var doms = {};
+        data.catchall.forEach(function (x) {
+            var dm = String(x.dom || '');
+            if (/^[a-z0-9.-]+\.[a-z]{2,}$/.test(dm) && dm !== 'royalbag.com' && !E.FREEMAIL[dm] && !E.MACHINE_DOM[dm]) doms[dm] = 1;
+        });
+        data.domCust = {};
+        inBatches(Object.keys(doms), 500, function (b) {
+            return runAll("SELECT LOWER(SUBSTR(email, INSTR(email,'@')+1)) AS dom, COUNT(DISTINCT company) AS n FROM contact " +
+                "WHERE company IS NOT NULL AND company NOT IN (28480, 50200) AND LOWER(SUBSTR(email, INSTR(email,'@')+1)) IN ('" +
+                b.join("','") + "') GROUP BY LOWER(SUBSTR(email, INSTR(email,'@')+1))");
+        }).forEach(function (r) { data.domCust[r.dom] = Number(r.n); });
 
         data._ms = Date.now() - t0;
         data._window = W;
@@ -2827,26 +2946,75 @@ function (query, runtime, file, cache, url, log) {
 
     /** verify_pull(): the checks that have actually gone wrong in real builds. */
     function verifyPull(data, today) {
-        var problems = [];
-        var latest = '';
-        data.messages.forEach(function (m) { if (m.msgdate > latest) latest = m.msgdate; });
+        var problems = [], latest = '', seen = {}, dup = false;
+        data.messages.forEach(function (m) { if (m.msgdate > latest) latest = m.msgdate; if (seen[m.id]) dup = true; seen[m.id] = 1; });
         // THE ONE THAT BIT TWICE: a truncated tail makes recent inbound look unanswered.
         if (latest.slice(0, 10) < addDays(today, -1))
             problems.push('The newest email in the data is ' + (latest || 'missing') + '. Recent inbound may read as unanswered.');
-        var seen = {};
-        data.messages.forEach(function (m) { if (seen[m.id]) problems.push('Duplicate message ids — pages were merged wrong.'); seen[m.id] = 1; });
+        if (dup) problems.push('Duplicate message ids \u2014 pages were merged wrong.');
         if (data.orders.some(function (o) { return o.status === 'A'; })) problems.push('A Pending Approval order survived the sales filter.');
-        return problems.filter(function (p, i, a) { return a.indexOf(p) === i; });
+        return problems;
+    }
+
+    // ------------------------------------------------------------ retention (live)
+    function retentionPull(today) {
+        var ids = Object.keys(E.RET_IDS).join(',');
+        var CY = +today.slice(0, 4);
+        var agg = runAll(
+            "SELECT NVL(c.companyname, c.entityid) AS customer, c.salesrep AS ownerid, t.recordtype AS kind, " +
+            "TO_CHAR(t.trandate,'YYYY-MM') AS ym, SUM(t.foreigntotal) AS amt, COUNT(*) AS cnt, " +
+            "MAX(TO_CHAR(t.trandate,'YYYY-MM-DD')) AS maxd FROM transaction t JOIN customer c ON c.id = t.entity " +
+            "WHERE ((t.recordtype = 'salesorder' AND t.trandate >= " + d((CY - 1) + '-01-01') + ") OR " +
+            "(t.recordtype = 'invoice' AND t.trandate >= " + d((CY - 3) + '-01-01') + " AND t.trandate < " + d((CY - 1) + '-01-01') + ")) " +
+            "AND c.salesrep IN (" + ids + ") " +
+            "GROUP BY NVL(c.companyname, c.entityid), c.salesrep, t.recordtype, TO_CHAR(t.trandate,'YYYY-MM') " +
+            "ORDER BY 1, 2, 3, 4");
+        // Activity: the retention system's own saved search, newest activity per customer.
+        var act = [];
+        function open(withFilter) {
+            var s = search.load({ id: 'customsearch_rep_customer_by_most_recent' });
+            if (withFilter) {
+                var f = s.filters.slice();
+                f.push(search.createFilter({ name: 'salesrep', operator: search.Operator.ANYOF, values: Object.keys(E.RET_IDS) }));
+                s.filters = f;
+            }
+            return { s: s, pg: s.runPaged({ pageSize: 1000 }) };
+        }
+        var o;
+        try { o = open(true); } catch (e) { log.debug('retention activity: running unfiltered', e.message); o = open(false); }
+        var cols = o.s.columns, ci = {};
+        cols.forEach(function (c, i) {
+            var l = String(c.label || c.name || '').toLowerCase();
+            if (ci.name == null && (l === 'name' || c.name === 'entityid' || c.name === 'companyname' || c.name === 'altname')) ci.name = i;
+            if (ci.rep == null && (l.indexOf('sales rep') >= 0 || c.name === 'salesrep')) ci.rep = i;
+            if (ci.date == null && l.indexOf('date') >= 0) ci.date = i;
+        });
+        if (ci.name == null || ci.rep == null || ci.date == null) throw new Error('retention activity search columns not recognised');
+        function isoOf(raw) {
+            if (!raw) return null;
+            try { var dt = format.parse({ value: raw, type: format.Type.DATE }); if (dt && !isNaN(dt.getTime())) return dt.getFullYear() + '-' + pad(dt.getMonth() + 1) + '-' + pad(dt.getDate()); }
+            catch (e) { /* fall through */ }
+            var m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})/.exec(String(raw));
+            return m ? m[3] + '-' + pad(+m[1]) + '-' + pad(+m[2]) : null;
+        }
+        o.pg.pageRanges.forEach(function (r) {
+            o.pg.fetch({ index: r.index }).data.forEach(function (res) {
+                var nm = res.getValue(cols[ci.name]);
+                if (!nm || /^\d+$/.test(String(nm))) nm = res.getText(cols[ci.name]) || nm;
+                act.push({ customer: nm, salesrep: Number(res.getValue(cols[ci.rep])), date: isoOf(res.getValue(cols[ci.date])) });
+            });
+        });
+        return { agg: agg, activity: act };
     }
 
     // ------------------------------------------------------------ lookups
     function names(ids) {
         var out = {};
-        inBatches(ids, 900, function (b) {
+        inBatches(ids.filter(function (i) { return i != null && !isNaN(i); }), 900, function (b) {
             return runAll('SELECT id, entityid, companyname, isperson FROM customer WHERE id IN (' + b.join(',') + ')');
         }).forEach(function (r) {
             var n = r.companyname || r.entityid;
-            // A name that is itself an email address is not shown — these pages get passed around.
+            // A name that is itself an email address is not shown -- these pages get passed around.
             if (n && /@/.test(n)) n = '(record ' + r.id + ')';
             if (n) out[Number(r.id)] = n;
         });
@@ -2867,130 +3035,6 @@ function (query, runtime, file, cache, url, log) {
         }).forEach(function (r) { out[Number(r.id)] = { tranid: r.tranid, type: r.recordtype }; });
         return out;
     }
-
-    /**
-     * The retention system's NetSuite pull (retention-pod skill, STEP 2), for the pod the
-     * rep belongs to, shaped into ns_raw_data.json and run through the ported engine.
-     */
-    /** Retention for this rep's pod, computed once per pod and reused for 4 hours. */
-    function retentionCached(who, today, refresh) {
-        var empId = null;
-        Object.keys(E.EMPLOYEE_TO_REP).forEach(function (k) { if (E.EMPLOYEE_TO_REP[k] === who) empId = Number(k); });
-        var pod = RET_PODS.filter(function (p) { return p.ids.indexOf(empId) >= 0; })[0];
-        if (!pod) return null;
-        var c = null, key = 'ret:v1:' + pod.name.replace(/\W+/g, '_') + ':' + today;
-        try { c = cache.getCache({ name: 'rb_scorecard_retention', scope: cache.Scope.PROTECTED }); } catch (e) { c = null; }
-        if (c && !refresh) {
-            try { var hit = c.get({ key: key }); if (hit) return JSON.parse(hit); } catch (e) { /* recompute */ }
-        }
-        var t0 = Date.now(), r = retentionFor(who, today);
-        log.audit('retention timing', { pod: pod.name, ms: Date.now() - t0 });
-        if (c && r) { try { c.put({ key: key, value: JSON.stringify(r), ttl: 4 * 3600 }); } catch (e) { /* too big or unavailable */ } }
-        return r;
-    }
-
-    function retentionFor(who, today) {
-        var empId = null;
-        Object.keys(E.EMPLOYEE_TO_REP).forEach(function (k) { if (E.EMPLOYEE_TO_REP[k] === who) empId = Number(k); });
-        var pod = RET_PODS.filter(function (p) { return p.ids.indexOf(empId) >= 0; })[0];
-        if (!pod) return null;
-        var IDS = pod.ids.join(','), full = {};
-        pod.ids.forEach(function (i) { full[i] = E.FULL[E.EMPLOYEE_TO_REP[i]]; });
-        var NAME = "NVL(c.companyname, c.entityid)";
-        function trans(type, from, to) {
-            return runAll("SELECT " + NAME + " AS customer, c.salesrep AS ownerid, TO_CHAR(t.trandate,'YYYY-MM') AS ym, "
-                + "SUM(t.foreigntotal) AS amt, COUNT(*) AS cnt, MAX(TO_CHAR(t.trandate,'MM/DD/YYYY')) AS maxd "
-                + "FROM transaction t JOIN customer c ON c.id = t.entity WHERE t.recordtype = '" + type + "' "
-                + "AND c.salesrep IN (" + IDS + ") AND t.trandate >= TO_DATE('" + from + "','YYYY-MM-DD') "
-                + (to ? "AND t.trandate < TO_DATE('" + to + "','YYYY-MM-DD') " : "")
-                + "GROUP BY " + NAME + ", c.salesrep, TO_CHAR(t.trandate,'YYYY-MM') ORDER BY 1, 3");
-        }
-        // Record types are salesorder and invoice — salesord/custinvc return zero rows silently.
-        var T = {}, T0 = Date.now();
-        var orders = trans('salesorder', '2025-01-01', null);
-        T.orders = Date.now() - T0; T0 = Date.now();
-        var invoices = trans('invoice', '2023-01-01', '2025-01-01');
-        T.invoices = Date.now() - T0; T0 = Date.now();
-        var activity = runAll("SELECT " + NAME + " AS customer, TO_CHAR(MAX(ta.duedate),'YYYY-MM-DD') AS d "
-            + "FROM task ta JOIN customer c ON c.id = ta.company WHERE c.salesrep IN (" + IDS + ") "
-            + "AND ta.duedate >= TO_DATE('2024-01-01','YYYY-MM-DD') AND ta.duedate <= CURRENT_DATE "
-            + "GROUP BY c.id, " + NAME + " ORDER BY c.id");
-        T.activity = Date.now() - T0; T0 = Date.now();
-        // Genuine correspondence only: no machine mail, no order confirmations or quote
-        // documents, no auto-replies, and no AR — AR is finance, not the rep being in touch.
-        // Only each customer's LATEST genuine contact matters, so the expensive check of the
-        // email body is made only on their 5 most recent emails. Customers whose 5 most
-        // recent are all machine-generated get the full scan, so the result stays exact
-        // (verified customer by customer against the full scan: 129 identical, 0 different).
-        var S = "UPPER(NVL(m.subject,' '))";
-        var CHEAP = "c.salesrep IN (" + IDS + ") AND m.messagedate >= TO_DATE('2025-01-01','YYYY-MM-DD') "
-            + "AND NOT (m.incoming = 'F' AND m.transaction IS NOT NULL AND m.hasattachment = 'T' "
-            + "  AND " + S + " NOT LIKE 'RE:%' AND " + S + " NOT LIKE 'FW%') "
-            + ['AUTOMATIC REPLY%', 'OUT OF OFFICE%', 'UNDELIVERABLE%', '%STATEMENT%', '%OPEN INVOICE%', '%PAST DUE%',
-               '%OVERDUE%', '%REMITTANCE%', '%COLLECTION%', '%PAYMENT #%', '%PAYMENT APPLIED%', '%YOUR PAYMENT%',
-               '%PREPAYMENT REQUIRED%'].map(function (p) { return "AND " + S + " NOT LIKE '" + p + "' "; }).join('')
-            + "AND NVL(LOWER(m.authoremail),' ') <> 'suri@royalbag.com' ";
-        var BODY_OK = "NVL(m2.message,' ') NOT LIKE '<?xml%' AND NVL(m2.message,' ') NOT LIKE '%<!DOCTYPE pdf%'";
-        var TOP = 5;
-        var ranked = runAll("SELECT r.cid, MAX(" + NAME + ") AS customer, "
-            + "TO_CHAR(MAX(CASE WHEN " + BODY_OK + " THEN r.md END),'YYYY-MM-DD') AS d, "
-            + "SUM(CASE WHEN " + BODY_OK + " THEN 1 ELSE 0 END) AS ok, COUNT(*) AS ranked "
-            + "FROM (SELECT c.id AS cid, m.id AS mid, m.messagedate AS md, "
-            + "  ROW_NUMBER() OVER (PARTITION BY c.id ORDER BY m.messagedate DESC, m.id DESC) AS rn "
-            + "  FROM message m JOIN customer c ON c.id = m.entity WHERE " + CHEAP + ") r "
-            + "JOIN message m2 ON m2.id = r.mid JOIN customer c ON c.id = r.cid "
-            + "WHERE r.rn <= " + TOP + " GROUP BY r.cid ORDER BY r.cid");
-        var contacts = [], deep = [];
-        ranked.forEach(function (r) {
-            if (Number(r.ok) > 0) contacts.push({ cid: Number(r.cid), customer: r.customer, d: r.d });
-            else if (Number(r.ranked) >= TOP) deep.push(Number(r.cid));   // all 5 were machine mail: look further back
-        });
-        var t1 = Date.now();
-        inBatches(deep, 900, function (b) {
-            return runAll("SELECT c.id AS cid, " + NAME + " AS customer, TO_CHAR(MAX(m.messagedate),'YYYY-MM-DD') AS d "
-                + "FROM message m JOIN customer c ON c.id = m.entity WHERE " + CHEAP + " AND c.id IN (" + b.join(',') + ") "
-                + "AND NVL(m.message,' ') NOT LIKE '<?xml%' AND NVL(m.message,' ') NOT LIKE '%<!DOCTYPE pdf%' "
-                + "GROUP BY c.id, " + NAME);
-        }).forEach(function (r) { contacts.push({ cid: Number(r.cid), customer: r.customer, d: r.d }); });
-        contacts.sort(function (x, y) { return x.cid - y.cid; });
-        T.contacts = Date.now() - T0; T.deep_customers = deep.length; T.deep_ms = Date.now() - t1; T0 = Date.now();
-        // Forward-dated tasks with genuine reorder intent — not birthdays or generic follow-ups.
-        var tasks = runAll("SELECT " + NAME + " AS customer, TO_CHAR(MIN(ta.duedate),'YYYY-MM-DD') AS d "
-            + "FROM task ta JOIN customer c ON c.id = ta.company WHERE c.salesrep IN (" + IDS + ") "
-            + "AND ta.duedate > CURRENT_DATE AND REGEXP_LIKE(LOWER(ta.title), "
-            + "'reorder|re-order|restock|re-stock|stock up|order due|time to order|due to order') "
-            + "GROUP BY c.id, " + NAME + " ORDER BY c.id");
-
-        T.tasks = Date.now() - T0;
-        // STEP 3 — ns_raw_data.json: each customer-month row expands into cnt orders of amt/cnt.
-        function expand(rows) {
-            var out = [];
-            rows.forEach(function (r) {
-                var cnt = Number(r.cnt) || 1, amt = Number(r.amt) || 0, nm = RET.stripC(r.customer);
-                for (var i = 0; i < cnt; i++) out.push({ date: r.maxd, customer: nm, amount: amt / cnt, owner: full[Number(r.ownerid)] || '' });
-            });
-            return out;
-        }
-        var repTasks = {};
-        tasks.forEach(function (r) { repTasks[RET.stripC(r.customer)] = r.d; });
-        var raw = {
-            pod_members: pod.ids.map(function (i) { return full[i]; }),
-            orders: expand(orders), invoices: expand(invoices),
-            activity: activity.map(function (r) { return { customer: RET.stripC(r.customer), last_activity_date: r.d }; }),
-            contacts: contacts.map(function (r) { return { customer: RET.stripC(r.customer), date: r.d }; }),
-            rep_tasks: repTasks, exclusions: RET_EXCEPTIONS
-        };
-        var res = RET.compute(raw, today);
-        var reps = {};
-        pod.ids.forEach(function (i) { reps[full[i]] = RET.view(res.customers, full[i]); });
-        var podView = RET.view(res.customers, null);
-        log.audit('retention computed', { pod: pod.name, ms_by_query: T, customers: res.customers.length, rejectedSnoozes: res.rejected.length,
-            rows: { orders: orders.length, invoices: invoices.length, activity: activity.length, contacts: contacts.length, tasks: tasks.length } });
-        return { asOf: today, reps: reps, pod: podView, THIN_BOOK_MIN: RET.THIN_BOOK_MIN };
-    }
-
-
-    // ------------------------------------------------------------ links
     function linker(base) {
         var NS = base + '/app/';
         var TYPE_PATH = { estimate: 'accounting/transactions/estimate.nl?id=',
@@ -3006,246 +3050,163 @@ function (query, runtime, file, cache, url, log) {
         };
     }
 
-    // ------------------------------------------------------------ time
-    /** Today and now on the office clock (US Eastern, real DST), whatever zone the server runs in. */
-    function etParts(date) {
-        var et = E.utcToEt(date.getTime());
-        var dt = E.fmtMin(et) + ':' + ('0' + new Date(et).getUTCSeconds()).slice(-2);
-        return { date: E.iso(et), dt: dt };
+    // ------------------------------------------------------------ cache (chunked: N/cache values cap at 500KB)
+    var CHUNK = 400000;
+    function cacheGet(c, key) {
+        var head = c.get({ key: key });
+        if (!head) return null;
+        var h = JSON.parse(head), s = '';
+        for (var i = 0; i < h.n; i++) { var part = c.get({ key: key + ':' + i }); if (part == null) return null; s += part; }
+        return JSON.parse(s);
+    }
+    function cachePut(c, key, obj, ttl) {
+        var s = JSON.stringify(obj), n = Math.ceil(s.length / CHUNK);
+        if (n > 12) return;
+        for (var i = 0; i < n; i++) c.put({ key: key + ':' + i, value: s.slice(i * CHUNK, (i + 1) * CHUNK), ttl: ttl });
+        c.put({ key: key, value: JSON.stringify({ n: n }), ttl: ttl });
     }
 
-    // ------------------------------------------------------------ build
-    /** What NetSuite says "now" is in this session, minus real UTC: the viewer's offset. */
-    function sessionOffsetMinutes() {
-        try {
-            var r = runAll("SELECT TO_CHAR(CURRENT_DATE,'YYYY-MM-DD HH24:MI:SS') AS now FROM DUAL")[0];
-            if (!r || !r.now) return null;
-            return Math.round(((E.P(r.now) - Date.now()) / E.MIN) / 15) * 15;
-        } catch (e) { return null; }   // only used for zones outside the table
-    }
-
-    /**
-     * Put every timestamp on the office clock before computing. message = UTC (handled
-     * by the engine), phonecall = Eastern already, everything else = the viewer's zone.
-     */
-    function toOfficeClock(data, viewer) {
-        var east = E.zone(EASTERN);
-        function fix(s) { return s ? E.fmtSec(east.fromUtc(viewer.toUtc(E.P(s)))) : s; }
-        data.cases.forEach(function (r) { r.created = fix(r.created); r.closed = fix(r.closed); });
-        data.openCases.forEach(function (r) { r.created = fix(r.created); r.touched = fix(r.touched); });
-        data.customers.forEach(function (r) { r.created = fix(r.created); });
-        data.quotes.forEach(function (r) { r.created = fix(r.created); });
-        data.opps.forEach(function (r) { r.created = fix(r.created); });
-        data.orders.forEach(function (r) { r.created = fix(r.created); });
-    }
-
-    /** Every date-time shown in a list, from the office clock to the viewer's own. */
-    function toViewerClock(pay, viewer) {
-        var east = E.zone(EASTERN), DT = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
-        function conv(q) {
-            Object.keys(q).forEach(function (k) {
-                q[k].rows = q[k].rows.map(function (row) {
-                    return row.map(function (c) {
-                        return (typeof c === 'string' && DT.test(c)) ? E.fmtMin(viewer.fromUtc(east.toUtc(E.P(c)))) : c;
-                    });
-                });
-            });
-        }
-        conv(pay.queues); conv(pay.unowned);
-        Object.keys(pay.members || {}).forEach(function (m) { conv(pay.members[m].queues); });
-    }
-
-    /**
-     * Pull and compute ONCE, then build every rep's page from the same data. The pull is
-     * identical for every rep (all customer email, tickets, calls); only the slicing
-     * differs. So the first visitor pays for the pull and every rep's page is cached from it.
-     */
-    function buildAll(ctx) {
-        var now = etParts(new Date());
-        var today = now.date;
+    // ------------------------------------------------------------ build one page
+    function build(view, ctx) {
+        var nowUtc = Date.now();
+        var etNow = ET.fromUtc(nowUtc);
+        var nowEt = stamp(etNow, true), today = nowEt.slice(0, 10);
         var weeks = E.weeksEnding(today);
-        var data = pull(weeks, today);
+        var V = ctx.zone;
+        var data = pull(weeks, today, V);
         var problems = verifyPull(data, today);
-        var viewer = ctx.viewer;
-        if (!viewer.isEastern) toOfficeClock(data, viewer.zone);
 
-        var C = E.compute(data, { today: today, weeks: weeks, dataCutoff: now.dt, now: now.dt, quoteAgeFrom: today });
+        // Retention is a position shared by every page; compute once and keep it a few hours.
+        var retention = null, retErr = null;
+        try {
+            var rkey = 'ret:v2:' + today;
+            retention = ctx.cache ? cacheGet(ctx.cache, rkey) : null;
+            if (!retention) {
+                var rp = retentionPull(today);
+                retention = E.retentionCompute(rp.agg, rp.activity, today);
+                if (ctx.cache) cachePut(ctx.cache, rkey, retention, 6 * 3600);
+            }
+        } catch (e) { retErr = e.message || String(e); log.error('retention', e); retention = null; }
 
-        // Names, case numbers and transaction numbers — for what any rep's page shows, in one go.
-        var ids = { cust: {}, 'case': {}, tran: {} };
-        E.EVERYONE.forEach(function (n) {
-            var r = E.referencedIds(n, C);
-            ['cust', 'case', 'tran'].forEach(function (k) { r[k].forEach(function (i) { ids[k][i] = 1; }); });
-        });
-        function keys(o) { return Object.keys(o).map(Number); }
-        var NM = names(keys(ids.cust));
+        var C = E.compute(data, { today: today, weeks: weeks, dataCutoff: nowEt, now: nowEt, quoteAgeFrom: today });
+
+        // Names, case numbers and transaction numbers -- only for what this page shows.
+        var ids = E.referencedIdsFor(view.kind, view.who, C, retention);
+        var NM = names(ids.cust);
         var CN = {};
         data.cases.forEach(function (c) { CN[Number(c.id)] = c.casenumber; });
-        caseNos(keys(ids['case']), CN);
-        var TI = tranInfo(keys(ids.tran));
-        var link = linker(ctx.base);
+        caseNos(ids['case'], CN);
+        var TI = tranInfo(ids.tran);
         var R = {
-            cname: function (i) { return i == null ? '—' : (NM[i] || 'record ' + i); },
+            cname: function (i) { return i == null ? '\u2014' : (NM[i] || 'record ' + i); },
             caseNo: function (i) { return CN[i] || null; },
             tranInfo: function (i) { return TI[i] || null; },
-            link: link
+            link: linker(ctx.base)
         };
-        // Retention is slow (a whole pod's two-year history) and is a once-a-day position,
-        // so it is NOT computed here: the page shows "calculating" and fetches it separately.
-        var retention = 'pending';
+        var pay, allowed;
+        if (view.kind === 'director') { pay = E.directorPayload(C, R, retention, today); allowed = E.EVERYONE.slice(); }
+        else if (view.kind === 'podlead') { pay = E.podLeadPayload(view.who, C, R, retention, today); allowed = E.PODS[E.POD_OF[view.who]].members.slice(); }
+        else { pay = E.personPayload(view.who, C, R, retention, today); E.addFloors(pay.queues); E.addFloors(pay.unowned); allowed = [view.who]; }
+        var gate = E.leakGate(view.who || 'Sara', pay, allowed);
+        if (!gate.ownershipOk) throw new Error('Leakage gate: a row on this page belongs to someone else.');
+
+        displayInViewerZone(pay.queues, V);
+        displayInViewerZone(pay.unowned, V);
+        Object.keys(pay.members || {}).forEach(function (m) { displayInViewerZone(pay.members[m].queues, V); });
+
         var notices = problems.slice();
-        if (today > E.CAL_LAST) notices.push('The company calendar ends ' + E.CAL_LAST + ' — closures after that are not known, so business hours may be overstated. Regenerate the calendar.');
+        if (!retention) notices.push('Retention rows show a dash: the retention figures could not be computed on this load' + (retErr ? ' (' + retErr + ')' : '') + '.');
+        if (today > E.CAL_LAST) notices.push('The company calendar ends ' + E.CAL_LAST + ' \u2014 closures after that are not known, so business hours may be overstated. Extend the calendar block in this script.');
+        if (!V.known) notices.push('Your NetSuite time zone (' + V.tz + ') is not one this page knows, so record times are read as Eastern. Times may be shifted.');
 
-        log.audit('scorecard built', { pull_ms: data._ms, messages: data.messages.length,
-            cases: data.cases.length, open: data.openCases.length, calls: data.calls.length, problems: problems.length });
-        if (!viewer.isEastern) notices.push('Times are shown in your time zone (' + viewer.zone.label + '). Business hours are '
-            + 'always measured on the office clock: Mon–Thu 9–5, Fri 9–1 Eastern.');
-        if (!viewer.zone.known) notices.push('Your time zone (' + viewer.tz + ') is not in this page’s daylight-saving table, '
-            + 'so its current offset is used for every date; times near a clock change may be an hour off.');
-        var localNow = E.fmtMin(viewer.zone.fromUtc(Date.now()));
-        var all = {};
-        E.EVERYONE.forEach(function (n) {
-            var pay = E.personPayload(n, C, R, retention, today);
-            if (!viewer.isEastern) toViewerClock(pay, viewer.zone);
-            var gate = E.leakGate(n, pay);                 // every page names only its own rep
-            if (!gate.ownershipOk) throw new Error('Leakage gate: a row on ' + n + '’s page belongs to someone else.');
-            all[n] = { pay: pay, notices: notices.slice(), stamp: 'computed ' + localNow + ' ' + viewer.zone.label };
-        });
-        return all;
+        log.audit('scorecard built', { view: view.kind, who: view.who, ms: data._ms, sql: SQL_COUNT, messages: data.messages.length,
+            cases: data.cases.length, open: data.openCases.length, calls: data.calls.length, masked: gate.masked,
+            problems: problems.length, governance_left: runtime.getCurrentScript().getRemainingUsage() });
+        return {
+            pay: pay, notices: notices, kind: view.kind,
+            stamp: 'computed ' + stamp(V.fromUtc(nowUtc), false) + ' ' + V.tz,
+            tzNote: V.tz === EASTERN ? 'Times are US Eastern \u2014 the office clock.'
+                : 'Times in the lists are in your NetSuite time zone (' + V.tz + '). Business hours are measured on the office clock (US Eastern).',
+            diag: { window: data._window, counts: { messages: data.messages.length, cases: data.cases.length,
+                open: data.openCases.length, calls: data.calls.length, customers: data.customers.length,
+                quotes: data.quotes.length, opps: data.opps.length, orders: data.orders.length,
+                ordersAll: data.ordersAll.length, catchall: data.catchall.length },
+                retention: retention, pull_ms: data._ms, sql: SQL_COUNT, masked: gate.masked, problems: problems,
+                viewer_tz: V.tz, governance_left: runtime.getCurrentScript().getRemainingUsage() }
+        };
     }
 
-    function param(script, name) {
-        try { var v = script.getParameter({ name: name }); return v === undefined ? null : v; }
-        catch (e) { return null; }                    // parameter not created on the script record
+    function idList(name, dflt) {
+        var v = runtime.getCurrentScript().getParameter({ name: name });
+        if (v == null || v === '') return dflt;
+        return String(v).split(',').map(function (s) { return Number(String(s).trim()); }).filter(Boolean);
     }
-
-    /** Everything runs inside this, so any failure shows its real message on the page
-     *  and in the execution log instead of NetSuite's generic "unexpected error". */
-    function onRequest(context) {
-        var stage = 'start';
-        try {
-            log.debug('scorecard request', 'loaded; starting');
-            var at = function (s) { stage = s; };
-            init(at);
-            return handle(context, at);
-        } catch (e) {
-            log.error('scorecard failed at ' + stage, (e && (e.name + ': ' + e.message + '\n' + (e.stack || ''))) || String(e));
-            try {
-                if (!PAGE) throw new Error('page not initialised');
-                context.response.write(PAGE.message('Weekly scorecard — error',
-                    'Stopped at stage "' + stage + '": ' + ((e && (e.name || '') + ' ' + (e.message || '')) || String(e))
-                    + '. Nothing is shown rather than a partial page. Send this message to your NetSuite administrator.'));
-            } catch (e2) {
-                context.response.write('Scorecard error at ' + stage + ': ' + (e && e.message));
-            }
+    function viewFor(user, params, isAdmin, directors) {
+        var me = E.EMPLOYEE_TO_REP[Number(user.id)] || null;
+        var v = directors.indexOf(Number(user.id)) >= 0 ? { kind: 'director', who: null }
+            : me ? { kind: E.PODS[E.POD_OF[me]] && E.PODS[E.POD_OF[me]].lead === me ? 'podlead' : 'rep', who: me } : null;
+        var asked = params.view || params.rep;
+        if (asked && isAdmin) {
+            if (String(asked).toLowerCase() === 'team') return { kind: 'director', who: null };
+            var k = E.EVERYONE.filter(function (n) { return n.toLowerCase() === String(asked).toLowerCase(); })[0];
+            if (k) return { kind: E.PODS[E.POD_OF[k]] && E.PODS[E.POD_OF[k]].lead === k ? 'podlead' : 'rep', who: k };
         }
+        return v;
     }
 
-    /** Rep dropdown, rendered only for MANAGER_ROLES. Each option is that rep's page URL. */
-    function repPicker(script, current) {
-        var esc = function (t) { return String(t).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;'); };
-        var opts = (current ? '' : '<option value="" selected disabled>Choose a rep…</option>')
-            + E.EVERYONE.map(function (n) {
-                var u = url.resolveScript({ scriptId: script.id, deploymentId: script.deploymentId, params: { rep: n } });
-                return '<option value="' + esc(u) + '"' + (n === current ? ' selected' : '') + '>' + esc(E.FULL[n]) + '</option>';
-            }).join('');
-        return '<div class="controls" style="position:static;border-bottom:0;margin-bottom:0">'
-            + '<label class="lab" for="repsel">Rep</label>'
-            + '<select id="repsel" onchange="if(this.value)location.href=this.value">' + opts + '</select>'
-            + '<span class="mid">Manager view — only shown to Administrator, CEO, COO and Sales Manager roles.</span></div>';
-    }
-
-    function handle(context, at) {
+    function onRequest(context) {
         var req = context.request, res = context.response;
         if (req.method !== 'GET') { res.write(PAGE.message('Scorecard', 'Use GET.')); return; }
         var user = runtime.getCurrentUser();
         var script = runtime.getCurrentScript();
-        at('access');
-        // A rep: their own scorecard, and nothing on the request can change that.
-        // A manager role: may pick any rep from the dropdown (&rep=<first name>).
-        var own = E.EMPLOYEE_TO_REP[Number(user.id)] || null;
-        var isManager = MANAGER_ROLES.indexOf(Number(user.role)) >= 0;
-        var who = own;
-        if (isManager && req.parameters.rep) {
-            var asked = String(req.parameters.rep).toLowerCase();
-            E.EVERYONE.forEach(function (n) { if (n.toLowerCase() === asked) who = n; });
+        var admins = idList('custscript_rb_sc_admins', ADMIN_DEFAULT);
+        var directors = idList('custscript_rb_sc_directors', DIRECTOR_DEFAULT);
+        var isAdmin = admins.indexOf(Number(user.id)) >= 0;
+        var view = viewFor(user, req.parameters, isAdmin, directors);
+        // An admin who is not on the roster lands on the team view rather than an empty page.
+        if (!view && isAdmin) view = { kind: 'director', who: null };
+
+        var bar = null;
+        if (isAdmin) {
+            var link = function (v, label) {
+                return '<a href="' + url.resolveScript({ scriptId: script.id, deploymentId: script.deploymentId, params: { view: v } }) + '">' + label + '</a>';
+            };
+            bar = '<p class="mid">Admin view &middot; ' + [link('team', 'Team (Sara)')].concat(E.EVERYONE.map(function (n) { return link(n, n); })).join(' &middot; ') + '</p>';
         }
-        var picker = isManager ? repPicker(script, who) : '';
-        if (!who) {
-            res.write(isManager
-                ? PAGE.message('Weekly scorecard', 'Choose a rep to open their scorecard.').replace('<h1>', picker + '<h1>')
-                : PAGE.message('Weekly scorecard', 'There is no scorecard for your login. If you think there should be, '
-                    + 'ask for your employee record to be added to the scorecard roster.'));
+        if (!view) {
+            res.write(PAGE.message('Weekly scorecard', isAdmin
+                ? 'You are not on the scorecard roster. Pick a view above, or add ?view=team or ?view=<first name> to the URL.'
+                : 'There is no scorecard for your login. If you think there should be, ask for your employee record to be added to the roster.')
+                .replace('<h1>', (bar || '') + '<h1>'));
             return;
         }
 
-        if (req.parameters.part === 'retention') {
-            at('retention');
-            var today = etParts(new Date()).date, retv = null;
-            try { retv = retentionCached(who, today, req.parameters.refresh === '1'); }
-            catch (e) { log.error('retention failed', (e && e.name) + ': ' + (e && e.message)); retv = null; }
-            var closed = E.closedWeeks(E.weeksEnding(today)).idx;
-            function blank(rs) { rs.forEach(function (r) { closed.forEach(function (w) { r.weekly[w] = null; }); }); return rs; }
-            var outj = { who: who, rows: blank(E.retentionRows(who, retv)), pod: blank(E.podRetentionRows(who, retv)), members: {} };
-            var pn = E.POD_OF[who];
-            if (pn && E.PODS[pn].lead === who) E.PODS[pn].members.forEach(function (m) {
-                if (m !== who) outj.members[m] = blank(E.retentionRows(m, retv));
-            });
-            res.setHeader({ name: 'Content-Type', value: 'application/json' });
-            res.write(JSON.stringify(outj));
-            return;
-        }
-
-        at('preferences');
-        var tz = null;
-        try { tz = user.getPreference({ name: 'TIMEZONE' }); } catch (e) { tz = null; }
-        var mins = param(script, 'custscript_rb_sc_cache_minutes');
-        mins = mins === null || mins === '' ? 30 : Number(mins);
-        at('cache');
-        var c = null;
-        try { c = cache.getCache({ name: 'rb_scorecard', scope: cache.Scope.PROTECTED }); } catch (e) { c = null; mins = 0; }
-        function keyOf(n) { return 'v3:' + n + ':' + tz; }
-        var key = keyOf(who);
+        var tz = String(user.getPreference({ name: 'TIMEZONE' }) || EASTERN);
+        var V = zone(tz);
+        var mins = script.getParameter({ name: 'custscript_rb_sc_cache_minutes' });
+        mins = mins === null || mins === '' ? 10 : Number(mins);
+        var c = cache.getCache({ name: 'rb_scorecard_v2', scope: cache.Scope.PROTECTED });
+        var key = 'p:' + view.kind + ':' + (view.who || 'team') + ':' + tz;
         var out = null;
         try {
-            if (mins > 0 && req.parameters.refresh !== '1') {
-                var hit = null;
-                try { hit = c.get({ key: key }); } catch (e) { hit = null; }
-                if (hit) out = JSON.parse(hit);
-            }
+            if (mins > 0 && req.parameters.refresh !== '1') out = cacheGet(c, key);
             if (!out) {
-                at('domain');
                 var base = 'https://' + url.resolveDomain({ hostType: url.HostType.APPLICATION });
-                at('time zone');
-                var vz = E.zone(tz, sessionOffsetMinutes());
-                var viewer = { tz: tz, zone: vz, isEastern: vz.known && vz.label === 'ET' };
-                at('pull + compute');
-                var tb = Date.now();
-                var all = buildAll({ base: base, viewer: viewer });
-                out = all[who];
-                if (mins > 0) Object.keys(all).forEach(function (n) {
-                    var s = JSON.stringify(all[n]);
-                    try { if (s.length < 480000) c.put({ key: keyOf(n), value: s, ttl: Math.max(300, mins * 60) }); }
-                    catch (e) { log.debug('cache put skipped', n + ': ' + e.message); }
-                });
-                log.audit('scorecard timing', { requested: who, ms: Date.now() - tb, pages_cached: mins > 0 ? Object.keys(all).length : 0 });
+                out = build(view, { base: base, zone: V, cache: mins > 0 ? c : null });
+                if (mins > 0) cachePut(c, key, out, Math.max(300, mins * 60));
             }
         } catch (e) {
             log.error('scorecard failed', e);
-            res.write(PAGE.message('Weekly scorecard', 'The scorecard could not be computed: ' + ((e && e.name ? e.name + ': ' : '') + (e.message || e))
+            res.write(PAGE.message('Weekly scorecard', 'The scorecard could not be computed: ' + (e.message || e)
                 + '. Nothing is shown rather than a partial page.'));
             return;
         }
-        at('render');
-        try {
-            out.pay.retUrl = url.resolveScript({ scriptId: script.id, deploymentId: script.deploymentId,
-                params: { rep: who, part: 'retention' } });
-        } catch (e) { out.pay.retUrl = null; log.error('retention url', e && e.message); }
-        res.write(PAGE.render(out.pay, { stamp: out.stamp, notices: out.notices, adminBar: picker,
-            scope: who === own ? (isManager ? ((out.pay.pod && out.pay.pod.length)
-                    ? 'This file covers you and the ' + out.pay.podName + ' pod you lead. Use the Rep dropdown to open any other rep’s.'
-                    : 'Your own scorecard. Use the Rep dropdown to open another rep’s.') : null) : 'Manager view of ' + E.FULL[who] + '’s scorecard. ' + E.FULL[who].split(' ')[0]
-                + ' sees exactly this page when they open it themselves.' }));
+        if (req.parameters.diag === '1' && isAdmin) {
+            res.setHeader({ name: 'Content-Type', value: 'application/json' });
+            res.write(JSON.stringify({ view: view, timezone: tz, diag: out.diag, notices: out.notices }, null, 1));
+            return;
+        }
+        res.write(PAGE.render(out.pay, { kind: out.kind, stamp: out.stamp, tzNote: out.tzNote, notices: out.notices, adminBar: bar }));
     }
 
     return { onRequest: onRequest };
